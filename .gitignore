@@ -72,3 +72,7 @@ venv/
 lib/python3.13/
 lib64
 pyvenv.cfg
+_build/
+test/apply_sim
+test/readback_test
+test/powerloss_sim

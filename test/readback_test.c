@@ -54,7 +54,7 @@ void     otah_write_words(uint32_t a, const uint32_t* s, uint32_t nw) {
 uint32_t otah_gpregret_get(void)                           { return g_gpregret; }
 void     otah_gpregret_set(uint32_t v)                     { g_gpregret = v; }
 uint16_t otah_crc16(uint32_t a, uint32_t len)              { (void)a; (void)len; return 0x1234; }
-void otah_settings_commit(uint16_t b, uint16_t c, uint32_t s) { g_bank0 = b; g_crc = c; g_size = s; g_committed = 1; }
+void otah_settings_commit(uint16_t b, uint16_t c, uint32_t s) { g_bank0 = b; g_crc = c; g_size = s; g_committed = (b == 0x01); }   // a commit = app marked VALID (the apply also writes an INVALID marker first)
 
 #include "ota_delta.c"   // unit under test (its static page-cache g_cache_page/g_cache_dirty are visible here)
 
@@ -75,7 +75,7 @@ static void stage_flash(void) {
     memcpy(FLASH + MOTA_NRF52_APP_BASE, g_base, g_base_n);          // running image at APP_BASE
     memcpy(FLASH + g_write_start, g_mota, g_mota_n);                // staged .mota bottom-aligned
     static const uint8_t APRV4[4] = {'A','P','R','V'};
-    memcpy(FLASH + g_write_start + 8 + 193, APRV4, 4);             // approval @ manifest offset 193 (APRV)
+    memcpy(FLASH + g_write_start + 8 + 229, APRV4, 4);             // approval @ manifest offset 229 (v3, APRV)
     g_gpregret = GPREGRET_OTA_APPLY;
     g_committed = 0; g_bank0 = 0; g_size = 0;
     g_cache_page = 0; g_cache_dirty = 0;                           // reset ota_delta.c's static page cache
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     const char* mota_p = argc > 2 ? argv[2] : "vectors/delta.mota";
     const char* new_p  = argc > 3 ? argv[3] : "vectors/new.img";
     g_base_n = load(base_p, &g_base); g_mota_n = load(mota_p, &g_mota); g_exp_n = load(new_p, &g_expect);
-    g_write_start = (uint32_t)((MOTA_NRF52_FS_START - g_mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
+    g_write_start = (uint32_t)((MOTA_NRF52_STAGE_TOP - g_mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
     if (g_write_start < MOTA_NRF52_APP_BASE + g_base_n) { fprintf(stderr, "mota overlaps app!\n"); return 2; }
 
     int fails = 0;

@@ -20,6 +20,11 @@ extern "C" {
 // Returns false if there was nothing to do, or it failed (caller continues the normal boot/DFU path).
 bool ota_delta_check_and_apply(void);
 
+// Resume an apply that a power loss / reset interrupted (journal at MOTA_NRF52_JOURNAL). Must run BEFORE
+// the DFU-mode decision: during an apply the app is marked invalid, and check_dfu_mode() would otherwise
+// park in BLE DFU forever instead of finishing the update. Returns true iff it completed + committed.
+bool ota_delta_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

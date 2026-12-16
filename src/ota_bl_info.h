@@ -24,13 +24,18 @@
 
 // Highest `.mota` format_ver this bootloader's apply understands. Bump when the on-flash `.mota` layout the
 // bootloader parses changes (e.g. the fixed-layout manifest). The app requires bl.apply_abi >= mota.format_ver.
-#define MOTA_BL_APPLY_ABI  2u
+#define MOTA_BL_APPLY_ABI  3u   // v3: 8-byte merkle digests + payload_hash in the fixed manifest
 
 typedef struct {
   uint8_t  magic[8];     // MOTA_BL_MAGIC*
   uint16_t apply_abi;    // max .mota format_ver this bootloader can apply
   uint16_t codec_mask;   // bit i set => can apply codec_id i (in-place delta = bit 2)
-  uint8_t  reserved[4];  // 0
+  uint8_t  features;     // MOTA_BL_FEAT_* (was reserved[0], 0 in older bootloaders)
+  uint8_t  reserved[3];  // 0
 } mota_bl_info_t;
+
+// Power-safe apply: progress is journalled at MOTA_NRF52_JOURNAL and an interrupted apply resumes on the
+// next boot. The app must stage below MOTA_NRF52_STAGE_TOP (it always does from this version on).
+#define MOTA_BL_FEAT_JOURNAL  0x01u
 
 #endif // OTA_BL_INFO_H_

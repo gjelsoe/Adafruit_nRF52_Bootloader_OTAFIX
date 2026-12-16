@@ -3,3 +3,4 @@ apply_sim
 apply_sim_lto
 readback_test
 *.o
+powerloss_sim

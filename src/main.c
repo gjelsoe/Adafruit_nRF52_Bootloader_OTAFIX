@@ -187,6 +187,12 @@ int main(void) {
     led_state(STATE_WRITING_FINISHED);
   }
 
+  // MeshCore OTA: finish an in-place apply that a power loss interrupted. Before check_dfu_mode(), which
+  // would otherwise see the (deliberately invalidated) app and park in BLE DFU instead of resuming.
+  if ( ota_delta_resume() ) {
+    NVIC_SystemReset();
+  }
+
   // Check all inputs and enter DFU if needed
   // Return when DFU process is complete (or not entered at all)
   check_dfu_mode();

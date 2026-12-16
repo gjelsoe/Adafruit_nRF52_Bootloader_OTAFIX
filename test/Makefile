@@ -18,12 +18,22 @@ readback_test: readback_test.c $(SRC)/ota_delta.c $(SRC)/detools/detools.c $(SRC
                $(SRC)/ota_delta.h $(SRC)/ota_layout.h
 	$(CC) $(CFLAGS) -DOTA_DELTA_HOST_TEST $(INC) readback_test.c $(SRC)/detools/detools.c $(SRC)/sha256.c -o $@
 
-check: apply_sim readback_test
+# Power-cut sweep: cut power before every flash op of the apply (and, with the last arg 1, again before every
+# op of the resumed apply); every case must end in the new image (or the untouched old one before commit).
+powerloss_sim: powerloss_sim.c $(SRC)/ota_delta.c $(SRC)/detools/detools.c $(SRC)/sha256.c \
+               $(SRC)/ota_delta.h $(SRC)/ota_layout.h
+	$(CC) $(CFLAGS) -DOTA_DELTA_HOST_TEST $(INC) powerloss_sim.c $(SRC)/detools/detools.c $(SRC)/sha256.c -o $@
+
+check: apply_sim readback_test powerloss_sim
 	./apply_sim vectors/base.img vectors/delta.mota vectors/new.img
 	@echo
 	./readback_test
+	@echo
+	./powerloss_sim vectors/base.img vectors/delta.mota vectors/new.img 1 1
+	./powerloss_sim vectors/base.img vectors/delta.mota vectors/new.img 0 1
+	./powerloss_sim vectors_big/base.img vectors_big/delta.mota vectors_big/new.img 1 0
 
 clean:
-	rm -f apply_sim readback_test
+	rm -f apply_sim readback_test powerloss_sim
 
 .PHONY: check clean
