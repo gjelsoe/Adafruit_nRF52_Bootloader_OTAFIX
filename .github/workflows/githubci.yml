@@ -27,8 +27,21 @@ jobs:
           echo "matrix=$MATRIX_JSON"
           echo "matrix=$MATRIX_JSON" >> $GITHUB_OUTPUT
 
+  host-tests:
+    # The in-place .mota apply (src/ota_delta.c + detools + sha256) on the host: the committed test vectors,
+    # the LTO stale-readback regression and a power loss at every flash operation. No board build or
+    # release happens if these fail.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Apply / readback / power-loss tests
+        working-directory: test
+        run: make check
+
   build:
-    needs: set-matrix
+    needs: [set-matrix, host-tests]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
