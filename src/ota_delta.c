@@ -15,7 +15,8 @@ __attribute__((used)) const mota_bl_info_t g_mota_bl_info = {
     MOTA_BL_MAGIC4, MOTA_BL_MAGIC5, MOTA_BL_MAGIC6, MOTA_BL_MAGIC7 },
   MOTA_BL_APPLY_ABI,
   (uint16_t)(1u << 2),                 // this bootloader applies in-place (codec_id 2) deltas
-  { 0, 0, 0, 0 },
+  MOTA_BL_FEAT_JOURNAL,                // power-safe: interrupted applies resume (journal page)
+  { 0, 0, 0 },
 };
 
 // ---- `.mota` / EndF on-wire constants (mirror of src/helpers/ota/OtaFormat.h, C-friendly) ---------
@@ -24,7 +25,9 @@ static const uint8_t TRAILER[5]  = { 'v','k','4','9','6' };
 static const uint8_t ENDF[4]     = { 'E','n','d','F' };
 static const uint8_t APRV[4]     = { 'A','P','R','V' };
 #define ENDF_LEN          56u    // fixed trailer: marker(4)+body_len(4)+body_hash8(8)+fw_ver(4)+target(4)+hw_id(32)
-#define MOTA_MFL          197u   // fixed manifest-minus-leaves length (head 89 + base_hash 8 + signer 32 + sig 64 + approval 4)
+#define MOTA_FORMAT_VER   3u     // .mota format this bootloader parses (fixed layout v3)
+#define MOTA_HASH_LEN     8u     // merkle leaf/node/root digest length (sha2-256:8)
+#define MOTA_MFL          233u   // fixed manifest-minus-leaves length (head 125 + base_hash 8 + signer 32 + sig 64 + approval 4)
 #define MFLAG_FULL        0x01u
 #define MFLAG_SIGNED      0x02u
 #define CODEC_INPLACE     2u
@@ -46,6 +49,7 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
   static uint32_t gpregret_get(void)                                 { return otah_gpregret_get(); }
   static void     gpregret_set(uint32_t v)                           { otah_gpregret_set(v); }
   static void     gpregret2_set(uint32_t v)                          { (void)v; }   // diag no-op on host
+  static void     wdt_feed(void)                                     {}
   static uint16_t crc16_region(uint32_t a, uint32_t len)             { return otah_crc16(a, len); }
 #else
   #include "nrf.h"
@@ -73,6 +77,12 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
   // Diagnostic: stash an apply bail/progress code in GPREGRET2 (retained across the boot to the app, which
   // reads it back). SD is off in the bootloader, so a direct write is fine.
   static void     gpregret2_set(uint32_t v)                          { NRF_POWER->GPREGRET2 = v; }
+  // A watchdog the app started keeps running through the reset into the bootloader (nRF52 WDT can't be
+  // stopped). A long in-place apply must not be killed by it; feed every enabled reload register per step.
+  static void     wdt_feed(void) {
+    if (!NRF_WDT->RUNSTATUS) return;
+    for (int i = 0; i < 8; i++) if (NRF_WDT->RREN & (1u << i)) NRF_WDT->RR[i] = WDT_RR_RR_Reload;
+  }
   static uint16_t crc16_region(uint32_t a, uint32_t len)             { return crc16_compute((const uint8_t*)(uintptr_t)a, len, NULL); }
   static void otah_settings_commit(uint16_t bank0, uint16_t crc, uint32_t size) {
     bootloader_settings_t s; const bootloader_settings_t* cur;
@@ -86,6 +96,7 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
 #ifdef OTA_DELTA_HOST_TEST
   #define BANK_VALID_APP_V  0x01u
 #endif
+#define BANK_INVALID_APP_V  0xFFu   // anything but BANK_VALID_APP: bootloader_app_is_valid() refuses to jump
 
 #include "sha256.h"
 
@@ -154,8 +165,60 @@ static void cerase(uint32_t addr, uint32_t n) {                  // detools call
 struct apply_ctx {
   uint32_t patch_addr, patch_len, patch_pos;
   uint32_t ws_lo, ws_hi;        // workspace = [ws_lo, ws_hi); ws_hi == mota start (never written)
-  int step;
+  int step;                     // last COMPLETED step (persisted in the journal bitmap)
+  int jfail;                    // journal full / write problem -> abort the apply
 };
+
+// ---- apply journal (MOTA_NRF52_JOURNAL page, bootloader-owned) ------------------------------------
+// [0] "MJNL"  [4] mota_addr  [8] image_hash[0..8)  [16] DONE word (FFFFFFFF = running, 0 = finished)
+// [64..PAGE) step bitmap: completed step k <=> bit (k-1) cleared, cleared strictly in order, so the number
+// of leading cleared bits IS the last completed step. Only bits are cleared during the apply (NOR-safe,
+// one word write per step, no erase); the page is erased once, at the commit point of a fresh apply.
+#define J_ADDR        MOTA_NRF52_JOURNAL
+#define J_MAGIC       0x4C4E4A4Du          // "MJNL" little-endian
+#define J_DONE_OFF    16u
+#define J_MAP_OFF     64u
+#define J_MAX_STEPS   ((PAGE - J_MAP_OFF) * 8u)
+
+static uint32_t j_word(uint32_t off) { uint32_t w; fl_read(J_ADDR + off, &w, 4); return w; }
+static void     j_put(uint32_t off, uint32_t w) { fl_write_words(J_ADDR + off, &w, 1); }
+
+// Fresh apply: (re)initialise the journal for the container at `mota_addr`.
+static void j_begin(uint32_t mota_addr, const uint8_t* image_hash) {
+  fl_erase(J_ADDR);
+  uint32_t h[4] = { J_MAGIC, mota_addr, rd_u32(image_hash), rd_u32(image_hash + 4) };
+  fl_write_words(J_ADDR, h, 4);
+}
+static void j_finish(void) { j_put(J_DONE_OFF, 0); }
+
+// A journalled apply that has not finished: returns its `.mota` address, else 0.
+static uint32_t j_active(void) {
+  if (j_word(0) != J_MAGIC || j_word(J_DONE_OFF) != 0xFFFFFFFFu) return 0;
+  return j_word(4);
+}
+
+static int j_steps_done(void) {
+  int n = 0;
+  for (uint32_t off = J_MAP_OFF; off < PAGE; off += 4) {
+    uint32_t w = j_word(off);
+    if (w == 0) { n += 32; continue; }
+    while (!(w & 1u)) { n++; w >>= 1; }            // count cleared bits from bit 0 up
+    break;
+  }
+  return n;
+}
+
+// Persist "step s completed": clear bits [done, s). Steps only ever advance by one, so this is one word.
+static int j_set_steps(int done, int s) {
+  if (s <= done) return 0;
+  if ((uint32_t)s > J_MAX_STEPS) return -1;
+  for (int k = done; k < s; k++) {
+    uint32_t off = J_MAP_OFF + (uint32_t)(k / 32) * 4u;
+    uint32_t w = j_word(off) & ~(1u << (k % 32));
+    j_put(off, w);
+  }
+  return 0;
+}
 static int dt_mr(void* a, void* dst, uintptr_t src, size_t n) {
   struct apply_ctx* c = a; uint32_t addr = c->ws_lo + (uint32_t)src;
   if (addr + n > c->ws_hi) return -DETOOLS_IO_FAILED;
@@ -171,7 +234,15 @@ static int dt_me(void* a, uintptr_t addr0, size_t n) {
   if (addr + n > c->ws_hi) return -DETOOLS_IO_FAILED;
   cerase(addr, n); return DETOOLS_OK;
 }
-static int dt_ss(void* a, int s) { ((struct apply_ctx*)a)->step = s; return DETOOLS_OK; }
+static int dt_ss(void* a, int s) {
+  struct apply_ctx* c = a;
+  if (s == 0) return DETOOLS_OK;     // detools' "all steps completed" reset: the DONE word marks that instead
+  wdt_feed();
+  cache_flush();                     // the step's writes must be in flash BEFORE we record it as done
+  if (j_set_steps(c->step, s) < 0) { c->jfail = 1; return -DETOOLS_IO_FAILED; }
+  c->step = s;
+  return DETOOLS_OK;
+}
 static int dt_sg(void* a, int* s) { *s = ((struct apply_ctx*)a)->step; return DETOOLS_OK; }
 static int dt_pr(void* a, uint8_t* dst, size_t n) {
   struct apply_ctx* c = a;
@@ -186,7 +257,7 @@ struct mota_min {
 };
 static int parse_mota_at(uint32_t addr, struct mota_min* o) {
   uint8_t b[8 + MOTA_MFL];                          // MAGIC+total + the whole fixed manifest-minus-leaves
-  uint32_t avail = MOTA_NRF52_FS_START - addr;
+  uint32_t avail = MOTA_NRF52_STAGE_TOP - addr;      // a container must end below the journal page
   uint32_t hdr = avail < sizeof(b) ? avail : sizeof(b);
   if (hdr < 8 + MOTA_MFL) return 0;                 // need the whole fixed manifest in `b` (trailer read separately)
   fl_read(addr, b, hdr);
@@ -200,15 +271,16 @@ static int parse_mota_at(uint32_t addr, struct mota_min* o) {
   // present (zero-filled when not applicable), so there are no conditionals (docs/ota_protocol.md §4).
   br_t r = { b, hdr, 0, 1 };
   br_skip(&r, 4 + 4);                               // MAGIC + MOTA_TOTAL_SIZE (already validated above)
-  if (br_u8(&r) != 2) return 0;                     // format_ver
+  if (br_u8(&r) != MOTA_FORMAT_VER) return 0;       // format_ver
   uint8_t flags  = br_u8(&r);
   br_u8(&r);                                        // hash_algo
   br_skip(&r, 4 + 4);                               // target_id, fw_version (unused here)
   o->image_size   = br_u32(&r);
   o->payload_size = br_u32(&r);
   uint8_t bsl     = br_u8(&r);
-  br_skip(&r, 4);                                   // merkle_root
+  br_skip(&r, MOTA_HASH_LEN);                       // merkle_root (verified by the app before approving)
   const uint8_t* ih = br_take(&r, 32); if (ih) memcpy(o->image_hash, ih, 32);
+  br_skip(&r, 32);                                  // payload_hash (verified by the app before approving)
   o->codec_id     = br_u8(&r);
   br_skip(&r, 32);                                  // hw_id (unused here)
   o->is_full      = (flags & MFLAG_FULL) ? 1 : 0;
@@ -220,7 +292,7 @@ static int parse_mota_at(uint32_t addr, struct mota_min* o) {
   o->approved = (ap && memcmp(ap, APRV, 4) == 0) ? 1 : 0;
   if (bsl == 0 || bsl > 24 || o->payload_size == 0) return 0;
   uint32_t bs = 1u << bsl, bc = (o->payload_size + bs - 1) / bs;
-  uint32_t off = r.n + bc * 4;                      // leaves[] then payload
+  uint32_t off = r.n + bc * MOTA_HASH_LEN;          // leaves[] then payload
   o->payload_addr = addr + off;
   o->total = total;
   if (off + o->payload_size + 5 != total) return 0; // payload must end exactly at the trailer
@@ -240,7 +312,7 @@ static int parse_mota_at(uint32_t addr, struct mota_min* o) {
 // the current one is encountered first.)
 #define MOTA_MIN_LEN  (8 + MOTA_MFL + 5)
 static uint32_t scan_mota(struct mota_min* o) {
-  uint32_t top = (MOTA_NRF52_FS_START - MOTA_MIN_LEN) & ~(PAGE - 1);
+  uint32_t top = (MOTA_NRF52_STAGE_TOP - MOTA_MIN_LEN) & ~(PAGE - 1);
   for (uint32_t a = top + PAGE; a > APP_BASE; ) {        // walk page boundaries high -> low
     a -= PAGE;
     uint8_t m4[4]; fl_read(a, m4, 4);
@@ -267,22 +339,82 @@ static int find_body_len(uint32_t* body_len_out) {
   return 0;
 }
 
+// Clear the approval WITHOUT erasing anything: APRV -> 00000000 only clears bits, which NOR flash allows in
+// place. (The old version rewrote the whole page through the cache — erase + program — and a power cut in
+// between wiped the `.mota` header itself, so the journal had nothing left to resume.) The field sits at an
+// odd offset, so the (at most two) overlapping words are rewritten with just the approval bytes zeroed;
+// every other bit is written back unchanged, i.e. a pure bit-clear.
 static void clear_approval(const struct mota_min* o) {
-  uint8_t z[4] = { 0, 0, 0, 0 };
-  cwrite(o->approval_addr, z, 4);
-  cache_flush();
+  uint32_t a = o->approval_addr, e = a + 4;
+  for (uint32_t w = a & ~3u; w < e; w += 4) {
+    uint8_t b[4]; fl_read(w, b, 4);
+    for (uint32_t i = 0; i < 4; i++) if (w + i >= a && w + i < e) b[i] = 0;
+    uint32_t v; memcpy(&v, b, 4);
+    fl_write_words(w, &v, 1);
+  }
 }
 
-bool ota_delta_check_and_apply(void) {
+// Run (or resume) the in-place decode of the container at mota_addr, verify, and commit. The journal is
+// already active. Returns true on success (settings valid, journal DONE); false leaves the settings invalid
+// (-> DFU) and the journal DONE, so a failed apply never loops.
+static bool run_apply(uint32_t mota_addr, const struct mota_min* m, int resume) {
+  struct apply_ctx c;
+  c.patch_addr = m->payload_addr; c.patch_len = m->payload_size; c.patch_pos = 0;
+  c.ws_lo = APP_BASE; c.ws_hi = mota_addr;                     // workspace stays strictly below the mota
+  c.step = resume ? j_steps_done() : 0; c.jfail = 0;
+  g_cache_page = 0; g_cache_dirty = 0;
+  int r = detools_apply_patch_in_place_callbacks(dt_mr, dt_mw, dt_me, dt_ss, dt_sg, dt_pr,
+                                                 (size_t)m->payload_size, &c);
+  cache_flush();
+  if (r < 0) { gpregret2_set(c.jfail ? 0xBB : (0x90 | ((uint32_t)(-r) & 0x0F))); j_finish(); return false; }
+  if ((uint32_t)r != m->image_size) { gpregret2_set(0xB6); j_finish(); return false; }   // wrong size
+
+  uint8_t h[32];
+  sha256_region(APP_BASE, m->image_size, h);
+  if (memcmp(h, m->image_hash, 32) != 0) { gpregret2_set(0xB7); j_finish(); return false; }   // -> DFU
+
+  otah_settings_commit(BANK_VALID_APP_V, crc16_region(APP_BASE, m->image_size), m->image_size);
+  j_finish();                                                  // after the commit: a cut in between resumes,
+  gpregret2_set(resume ? 0xB9 : 0xB8);                         // finds all steps done, re-verifies, re-commits
+  return true;
+}
+
+static void keep_marker(void) {
   // Force a volatile read of the capability marker so -flto / --gc-sections cannot fold the reference away
   // and drop it — the running app scans the bootloader flash for it (ota_bl_info.h / OtaBlInfo.h).
   volatile uint8_t keep = *(const volatile uint8_t*)&g_mota_bl_info.magic[0];
-  if (keep == 0) return false;                      // 'M' (0x4D) != 0, so never taken; keeps the marker live
-  // ---- DIAGNOSTIC: stash a bail/progress code in GPREGRET2; the app reads it back into `ota status`.
-  // 0xB0 entered (pre-gate) | 0xB1 gate passed (GPREGRET was 0x6A) | 0xB2 no/unapproved mota |
-  // 0xB3 full/bad-codec | 0xB4 no body_len | 0xB5 base mismatch | 0x9N detools err N | 0xB6 wrong size |
-  // 0xB7 result-hash mismatch | 0xB8 SUCCESS. If status shows 0xB0 -> GPREGRET wasn't 0x6A at the bootloader.
+  (void)keep;
+}
+
+// DIAGNOSTIC codes stashed in GPREGRET2 (the app reads them back into `ota status`):
+// 0xB0 entered (pre-gate) | 0xB1 gate passed (GPREGRET was 0x6A) | 0xB2 no/unapproved mota |
+// 0xB3 full/bad-codec | 0xB4 no body_len | 0xB5 base mismatch | 0x9N detools err N | 0xB6 wrong size |
+// 0xB7 result-hash mismatch | 0xB8 SUCCESS | 0xB9 SUCCESS after resuming an interrupted apply |
+// 0xBA journal names no valid container (abandoned -> DFU) | 0xBB journal full.
+// If status shows 0xB0 -> GPREGRET wasn't 0x6A at the bootloader.
+
+bool ota_delta_resume(void) {
+  // An apply was cut short (power loss / reset). After a power-on reset GPREGRET is gone and the approval
+  // was already cleared, so the journal alone drives this. The base is partly overwritten, so there is no
+  // base check: the journal binds us to the exact container (address + image_hash prefix).
+  keep_marker();
+  uint32_t ja = j_active();
+  if (!ja) return false;
+  if (gpregret_get() == GPREGRET_OTA_APPLY) gpregret_set(0);
+  struct mota_min m;
+  uint8_t jh[8]; uint32_t w0 = j_word(8), w1 = j_word(12);
+  memcpy(jh, &w0, 4); memcpy(jh + 4, &w1, 4);
+  if (ja < APP_BASE || ja >= MOTA_NRF52_STAGE_TOP || (ja & (PAGE - 1)) || !parse_mota_at(ja, &m)
+      || memcmp(jh, m.image_hash, 8) != 0 || m.is_full || m.codec_id != CODEC_INPLACE) {
+    gpregret2_set(0xBA); j_finish(); return false;               // nothing applicable: give up -> DFU
+  }
+  return run_apply(ja, &m, 1);
+}
+
+bool ota_delta_check_and_apply(void) {
+  keep_marker();
   gpregret2_set(0xB0);
+  if (ota_delta_resume()) return true;              // (normally already handled before check_dfu_mode)
   if (gpregret_get() != GPREGRET_OTA_APPLY) return false;
   gpregret_set(0);                                  // consume the trigger so we never loop
   gpregret2_set(0xB1);
@@ -300,25 +432,15 @@ bool ota_delta_check_and_apply(void) {
   sha256_region(APP_BASE, body_len, base32);
   if (memcmp(base32, m.base_hash, 8) != 0)      { gpregret2_set(0xB5); goto reject; }   // wrong base
 
-  // commit point: clear approval BEFORE the destructive apply (a failure must not retry)
+  // ---- commit point, in this order (each step is safe to be cut after):
+  //  1. journal: from here on an interruption RESUMES this container (base still intact = step 0)
+  //  2. approval cleared (bit-clear, no erase): the GPREGRET path can never re-start it; the journal owns it
+  //  3. settings invalid: never jump into a half-patched app (UF2 leaves crc=0, which disables the CRC
+  //     check — without this a cut mid-apply booted a corrupt image)
+  j_begin(mota_addr, m.image_hash);
   clear_approval(&m);
-
-  struct apply_ctx c;
-  c.patch_addr = m.payload_addr; c.patch_len = m.payload_size; c.patch_pos = 0;
-  c.ws_lo = APP_BASE; c.ws_hi = mota_addr; c.step = 0;          // workspace stays strictly below the mota
-  int r = detools_apply_patch_in_place_callbacks(dt_mr, dt_mw, dt_me, dt_ss, dt_sg, dt_pr,
-                                                 (size_t)m.payload_size, &c);
-  cache_flush();
-  if (r < 0) { gpregret2_set(0x90 | ((uint32_t)(-r) & 0x0F)); return false; }   // detools error code in low nibble
-  if ((uint32_t)r != m.image_size) { gpregret2_set(0xB6); return false; }       // wrong reconstructed size
-
-  uint8_t h[32];
-  sha256_region(APP_BASE, m.image_size, h);
-  if (memcmp(h, m.image_hash, 32) != 0) { gpregret2_set(0xB7); return false; }   // result mismatch -> DFU
-
-  otah_settings_commit(BANK_VALID_APP_V, crc16_region(APP_BASE, m.image_size), m.image_size);
-  gpregret2_set(0xB8);
-  return true;
+  otah_settings_commit(BANK_INVALID_APP_V, 0, 0);
+  return run_apply(mota_addr, &m, 0);
 
 reject:
   clear_approval(&m);

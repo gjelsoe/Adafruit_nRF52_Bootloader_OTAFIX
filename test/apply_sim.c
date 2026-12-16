@@ -53,12 +53,12 @@ int main(int argc, char** argv) {
     memcpy(FLASH + MOTA_NRF52_APP_BASE, base, base_n);                       // running image at APP_BASE
 
     // stage the .mota bottom-aligned below FS_START, page-aligned (mirrors OtaStoreFlashNrf52)
-    uint32_t write_start = (uint32_t)((MOTA_NRF52_FS_START - mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
+    uint32_t write_start = (uint32_t)((MOTA_NRF52_STAGE_TOP - mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
     if (write_start < MOTA_NRF52_APP_BASE + base_n) { fprintf(stderr, "mota overlaps app!\n"); return 2; }
     memcpy(FLASH + write_start, mota, mota_n);
     // the app writes APRV into the staged manifest's approval field before reset — do the same here
     static const uint8_t APRV4[4] = {'A','P','R','V'};
-    memcpy(FLASH + write_start + 8 + 193, APRV4, 4);   // approval @ manifest offset 193 (fixed layout)
+    memcpy(FLASH + write_start + 8 + 229, APRV4, 4);   // approval @ manifest offset 229 (fixed layout v3)
     g_gpregret = GPREGRET_OTA_APPLY;
 
     printf("== layout ==\n  APP_BASE=0x%X base=%ld bytes (ends 0x%lX)\n  FS_START=0x%X  mota=%ld bytes @0x%X\n",

@@ -45,6 +45,15 @@
   See the [BLE advertising names](#ble-advertising-names) section for the current names.  
 ---
 
+## MeshCore `.mota` in-place OTA apply (power-safe)
+
+This build also applies MeshCore over-the-air delta updates (`.mota`, detools in-place) staged by the
+MeshCore firmware below the filesystem. Progress is journalled in the page just below `0xD4000`
+(`MOTA_NRF52_JOURNAL`, 0xD3000): an apply interrupted by a power cut resumes on the next power-up, and the
+bootloader never jumps into a half-patched app. Capability marker `MOTABLDR` advertises
+`features = MOTA_BL_FEAT_JOURNAL`. Host tests: `cd test && make check` and the power-cut sweep
+`./powerloss_sim <base.img> <delta.mota> <new.img> [uf2_crc0] [double]`.
+
 ## Boards supported
 - Elecrow ThinkNode M1
 - Elecrow ThinkNode M3
