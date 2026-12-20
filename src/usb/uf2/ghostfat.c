@@ -42,7 +42,7 @@
 
 typedef struct {
     uint8_t JumpInstruction[3];
-    uint8_t OEMInfo[8];
+    uint8_t OEMInfo[8] __attribute__((nonstring));               // fixed-width FAT text fields: no NUL
     uint16_t SectorSize;
     uint8_t SectorsPerCluster;
     uint16_t ReservedSectors;
@@ -59,13 +59,13 @@ typedef struct {
     uint8_t Reserved;
     uint8_t ExtendedBootSig;
     uint32_t VolumeSerialNumber;
-    uint8_t VolumeLabel[11];
-    uint8_t FilesystemIdentifier[8];
+    uint8_t VolumeLabel[11] __attribute__((nonstring));
+    uint8_t FilesystemIdentifier[8] __attribute__((nonstring));
 } __attribute__((packed)) FAT_BootBlock;
 
 typedef struct {
-    char name[8];
-    char ext[3];
+    char name[8] __attribute__((nonstring));
+    char ext[3] __attribute__((nonstring));
     uint8_t attrs;
     uint8_t reserved;
     uint8_t createTimeFine;
@@ -81,7 +81,8 @@ typedef struct {
 STATIC_ASSERT(sizeof(DirEntry) == 32);
 
 struct TextFile {
-  char const name[11];
+  // FAT 8.3 name: exactly 11 chars, no NUL terminator (GCC 15: -Wunterminated-string-initialization)
+  char const name[11] __attribute__((nonstring));
   char const *content;
 };
 

@@ -54,6 +54,15 @@ array, an obvious alias the compiler never gets wrong. So `readback_test` guards
    that catches a "someone reverted the fix" regression (1/2 can't, on the host). Verified: flipping
    `fl_read` back to a plain `memcpy` turns the suite red.
 
+## `layout_test` — low vs high staging
+
+Fills `0xD4000..0xED000` with a pattern standing for a companion's ExtraFS and checks that a low request
+(`0x6A`) never scans, journals or writes above `0xD3000`, that a high request (`0x6B`) applies a container
+staged below `0xEC000` with its journal there, that a container staged too low for the apply workspace is
+refused before any write (`0xBC`), and that journal-looking ExtraFS data at `0xEC000` is never resumed from
+or written. `apply_sim … high` and `powerloss_sim … 1` run the apply and the power-cut sweep in the high
+layout.
+
 ## Regenerating the committed vector
 
 `test/vectors/{base.img,new.img,delta.mota}` are built from the MeshCore reference (`tools/mota/motalib`)

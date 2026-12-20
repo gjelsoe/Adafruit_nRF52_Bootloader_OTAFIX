@@ -142,6 +142,7 @@ C_SRC += \
   src/screen.c \
   src/images.c \
   src/ota_delta.c \
+  src/ota_lzma.c \
   src/sha256.c \
   src/detools/detools.c \
 

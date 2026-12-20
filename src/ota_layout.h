@@ -29,4 +29,16 @@
 // Distinct from the Adafruit DFU magics (0x57 UF2, 0x4E serial, 0xA8 OTA-BLE) so it never enters DFU.
 #define GPREGRET_OTA_APPLY     0x6Au
 
+// High staging layout (MOTA_BL_FEAT_HIGH_STAGE). Repeater and sensor builds keep 0xD4000..0xED000 free (no
+// ExtraFS; InternalFS starts at 0xED000), so their app may stage up to the page below InternalFS and ask for
+// the apply with GPREGRET_OTA_APPLY_HIGH. Same rules as above, one level up: the journal is the last page
+// below FS_START_HIGH and containers end at/below it. The bootloader cannot see the build's role, so it uses
+// this layout ONLY when the app asks for it (GPREGRET_OTA_APPLY_HIGH) or a high journal is already active.
+// Companion builds (ExtraFS at 0xD4000) never ask, so their ExtraFS is never scanned for an apply, erased or
+// written. A low request (0x6A) keeps the low layout exactly as before.
+#define MOTA_NRF52_FS_START_HIGH   0x000ED000u                                          // InternalFS start
+#define MOTA_NRF52_JOURNAL_HIGH    (MOTA_NRF52_FS_START_HIGH - MOTA_NRF52_FLASH_PAGE)    // 0xEC000
+#define MOTA_NRF52_STAGE_TOP_HIGH  MOTA_NRF52_JOURNAL_HIGH
+#define GPREGRET_OTA_APPLY_HIGH    0x6Bu
+
 #endif // OTA_LAYOUT_H_

@@ -4,6 +4,7 @@
 #include "ota_delta.h"
 #include "ota_layout.h"
 #include "ota_bl_info.h"
+#include "ota_lzma.h"
 #include "detools/detools.h"
 #include <string.h>
 #include <stdint.h>
@@ -14,8 +15,8 @@ __attribute__((used)) const mota_bl_info_t g_mota_bl_info = {
   { MOTA_BL_MAGIC0, MOTA_BL_MAGIC1, MOTA_BL_MAGIC2, MOTA_BL_MAGIC3,
     MOTA_BL_MAGIC4, MOTA_BL_MAGIC5, MOTA_BL_MAGIC6, MOTA_BL_MAGIC7 },
   MOTA_BL_APPLY_ABI,
-  (uint16_t)(1u << 2),                 // this bootloader applies in-place (codec_id 2) deltas
-  MOTA_BL_FEAT_JOURNAL,                // power-safe: interrupted applies resume (journal page)
+  (uint16_t)((1u << 2) | (1u << 4)),  // in-place deltas: plain (codec 2) and LZMA-wrapped (codec 4)
+  MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE,   // power-safe resume; low (0x6A) or high (0x6B) staging
   { 0, 0, 0 },
 };
 
@@ -31,6 +32,8 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
 #define MFLAG_FULL        0x01u
 #define MFLAG_SIGNED      0x02u
 #define CODEC_INPLACE     2u
+#define CODEC_INPLACE_LZMA 4u    // the same detools in-place patch, wrapped in "LZMA alone" (ota_lzma.h)
+#define codec_ok(c)       ((c) == CODEC_INPLACE || (c) == CODEC_INPLACE_LZMA)
 #define PAGE              MOTA_NRF52_FLASH_PAGE
 
 // ---- platform flash / settings / gpregret abstraction --------------------------------------------
@@ -43,12 +46,15 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
   extern uint16_t otah_crc16(uint32_t addr, uint32_t len);
   extern void     otah_settings_commit(uint16_t bank0, uint16_t crc, uint32_t size);
   #define APP_BASE        MOTA_NRF52_APP_BASE
+  extern const uint8_t* otah_ptr(uint32_t addr);
   static void     fl_read(uint32_t a, void* d, uint32_t n)            { otah_read(a, d, n); }
+  static const volatile uint8_t* fl_ptr(uint32_t a)                  { return otah_ptr(a); }
   static void     fl_erase(uint32_t page)                            { otah_erase(page); }
   static void     fl_write_words(uint32_t a, const uint32_t* s, uint32_t nw) { otah_write_words(a, s, nw); }
   static uint32_t gpregret_get(void)                                 { return otah_gpregret_get(); }
   static void     gpregret_set(uint32_t v)                           { otah_gpregret_set(v); }
-  static void     gpregret2_set(uint32_t v)                          { (void)v; }   // diag no-op on host
+  static uint32_t g_gpregret2_host;                                  // diag code, readable by the host tests
+  static void     gpregret2_set(uint32_t v)                          { g_gpregret2_host = v; }
   static void     wdt_feed(void)                                     {}
   static uint16_t crc16_region(uint32_t a, uint32_t len)             { return otah_crc16(a, len); }
 #else
@@ -70,6 +76,7 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
     const volatile uint8_t* s = (const volatile uint8_t*)(uintptr_t)a; uint8_t* o = (uint8_t*)d;
     for (uint32_t i = 0; i < n; i++) o[i] = s[i];
   }
+  static const volatile uint8_t* fl_ptr(uint32_t a)                  { return (const volatile uint8_t*)(uintptr_t)a; }
   static void     fl_erase(uint32_t page)                            { nrfx_nvmc_page_erase(page); }
   static void     fl_write_words(uint32_t a, const uint32_t* s, uint32_t nw) { nrfx_nvmc_words_write(a, s, nw); }
   static uint32_t gpregret_get(void)                                 { return NRF_POWER->GPREGRET; }
@@ -106,11 +113,6 @@ static uint32_t rd_u32(const uint8_t* p) {
 
 // Tiny bounds-checked cursor so the manifest is parsed by reading each field by name in order, instead of
 // hand-computed offsets (mirrors MeshCore's OtaByteIO.h ByteReader). Any over-read flips ok=0.
-typedef struct { const uint8_t* p; uint32_t len, n; int ok; } br_t;
-static uint8_t  br_u8(br_t* r)  { if (r->ok && (uint64_t)r->n + 1 <= r->len) return r->p[r->n++]; r->ok = 0; return 0; }
-static uint32_t br_u32(br_t* r) { if (r->ok && (uint64_t)r->n + 4 <= r->len) { uint32_t v = rd_u32(r->p + r->n); r->n += 4; return v; } r->ok = 0; return 0; }
-static const uint8_t* br_take(br_t* r, uint32_t k) { if (r->ok && (uint64_t)r->n + k <= r->len) { const uint8_t* x = r->p + r->n; r->n += k; return x; } r->ok = 0; return NULL; }
-static void br_skip(br_t* r, uint32_t k) { if (r->ok && (uint64_t)r->n + k <= r->len) r->n += k; else r->ok = 0; }
 
 static void sha256_region(uint32_t addr, uint32_t len, uint8_t out[32]) {
   sha256_ctx_t c; sha256_init(&c);
@@ -162,8 +164,11 @@ static void cerase(uint32_t addr, uint32_t n) {                  // detools call
 }
 
 // ---- detools in-place callbacks (region addresses are 0-based; base sits at workspace offset 0) ---
+static ota_lzma_t g_lz;         // codec 4: ~8.6 KB decoder state (bss); see patch_open()
+
 struct apply_ctx {
   uint32_t patch_addr, patch_len, patch_pos;
+  int lzma;                     // codec 4: the patch is read through g_lz instead of straight from flash
   uint32_t ws_lo, ws_hi;        // workspace = [ws_lo, ws_hi); ws_hi == mota start (never written)
   int step;                     // last COMPLETED step (persisted in the journal bitmap)
   int jfail;                    // journal full / write problem -> abort the apply
@@ -174,7 +179,15 @@ struct apply_ctx {
 // [64..PAGE) step bitmap: completed step k <=> bit (k-1) cleared, cleared strictly in order, so the number
 // of leading cleared bits IS the last completed step. Only bits are cleared during the apply (NOR-safe,
 // one word write per step, no erase); the page is erased once, at the commit point of a fresh apply.
-#define J_ADDR        MOTA_NRF52_JOURNAL
+// Active layout: low (journal 0xD3000, containers below it) or high (journal 0xEC000). Chosen per boot from
+// the app's request (check_and_apply) or from whichever journal is active (resume); see ota_layout.h.
+static uint32_t g_jaddr = MOTA_NRF52_JOURNAL;   // journal page
+static uint32_t g_top   = MOTA_NRF52_STAGE_TOP; // a container must end at/below this
+static void use_layout(int high) {
+  g_jaddr = high ? MOTA_NRF52_JOURNAL_HIGH : MOTA_NRF52_JOURNAL;
+  g_top   = high ? MOTA_NRF52_STAGE_TOP_HIGH : MOTA_NRF52_STAGE_TOP;
+}
+#define J_ADDR        g_jaddr
 #define J_MAGIC       0x4C4E4A4Du          // "MJNL" little-endian
 #define J_DONE_OFF    16u
 #define J_MAP_OFF     64u
@@ -247,7 +260,9 @@ static int dt_sg(void* a, int* s) { *s = ((struct apply_ctx*)a)->step; return DE
 static int dt_pr(void* a, uint8_t* dst, size_t n) {
   struct apply_ctx* c = a;
   if (c->patch_pos + n > c->patch_len) return -DETOOLS_IO_FAILED;
-  fl_read(c->patch_addr + c->patch_pos, dst, n); c->patch_pos += (uint32_t)n; return DETOOLS_OK;
+  if (c->lzma) { if (ota_lzma_read(&g_lz, dst, (uint32_t)n) != (int32_t)n) return -DETOOLS_IO_FAILED; }
+  else fl_read(c->patch_addr + c->patch_pos, dst, n);
+  c->patch_pos += (uint32_t)n; return DETOOLS_OK;
 }
 
 // ---- `.mota` parse (fixed fields only) + EndF base location --------------------------------------
@@ -257,7 +272,8 @@ struct mota_min {
 };
 static int parse_mota_at(uint32_t addr, struct mota_min* o) {
   uint8_t b[8 + MOTA_MFL];                          // MAGIC+total + the whole fixed manifest-minus-leaves
-  uint32_t avail = MOTA_NRF52_STAGE_TOP - addr;      // a container must end below the journal page
+  if (addr >= g_top) return 0;
+  uint32_t avail = g_top - addr;                     // a container must end below the journal page
   uint32_t hdr = avail < sizeof(b) ? avail : sizeof(b);
   if (hdr < 8 + MOTA_MFL) return 0;                 // need the whole fixed manifest in `b` (trailer read separately)
   fl_read(addr, b, hdr);
@@ -269,30 +285,22 @@ static int parse_mota_at(uint32_t addr, struct mota_min* o) {
 
   // Fixed-layout manifest — every field at a constant offset; base_hash/signer/signature are always
   // present (zero-filled when not applicable), so there are no conditionals (docs/ota_protocol.md §4).
-  br_t r = { b, hdr, 0, 1 };
-  br_skip(&r, 4 + 4);                               // MAGIC + MOTA_TOTAL_SIZE (already validated above)
-  if (br_u8(&r) != MOTA_FORMAT_VER) return 0;       // format_ver
-  uint8_t flags  = br_u8(&r);
-  br_u8(&r);                                        // hash_algo
-  br_skip(&r, 4 + 4);                               // target_id, fw_version (unused here)
-  o->image_size   = br_u32(&r);
-  o->payload_size = br_u32(&r);
-  uint8_t bsl     = br_u8(&r);
-  br_skip(&r, MOTA_HASH_LEN);                       // merkle_root (verified by the app before approving)
-  const uint8_t* ih = br_take(&r, 32); if (ih) memcpy(o->image_hash, ih, 32);
-  br_skip(&r, 32);                                  // payload_hash (verified by the app before approving)
-  o->codec_id     = br_u8(&r);
-  br_skip(&r, 32);                                  // hw_id (unused here)
-  o->is_full      = (flags & MFLAG_FULL) ? 1 : 0;
-  const uint8_t* bh = br_take(&r, 8); if (bh) memcpy(o->base_hash, bh, 8);   // base_hash (zero for full)
-  br_skip(&r, 32 + 64);                             // signer pubkey + signature (zero when unsigned)
-  if (!r.ok) return 0;
-  o->approval_addr = addr + r.n;
-  const uint8_t* ap = br_take(&r, 4);
-  o->approved = (ap && memcmp(ap, APRV, 4) == 0) ? 1 : 0;
+  // Offsets into the manifest (mirror of OtaFormat.h MOTA_OFF_*); merkle_root, payload_hash, hw_id, signer
+  // and signature are verified by the app before it approves, so they are not read here.
+  const uint8_t* mf = b + 8;                        // after MAGIC + MOTA_TOTAL_SIZE (validated above)
+  if (mf[0] != MOTA_FORMAT_VER) return 0;           // format_ver
+  o->image_size   = rd_u32(mf + 11);
+  o->payload_size = rd_u32(mf + 15);
+  uint8_t bsl     = mf[19];
+  memcpy(o->image_hash, mf + 28, 32);
+  o->codec_id     = mf[92];
+  o->is_full      = (mf[1] & MFLAG_FULL) ? 1 : 0;   // flags
+  memcpy(o->base_hash, mf + 125, 8);                // base_hash (zero for full)
+  o->approval_addr = addr + 8 + 229;
+  o->approved = memcmp(mf + 229, APRV, 4) == 0;
   if (bsl == 0 || bsl > 24 || o->payload_size == 0) return 0;
   uint32_t bs = 1u << bsl, bc = (o->payload_size + bs - 1) / bs;
-  uint32_t off = r.n + bc * MOTA_HASH_LEN;          // leaves[] then payload
+  uint32_t off = 8 + MOTA_MFL + bc * MOTA_HASH_LEN; // leaves[] then payload
   o->payload_addr = addr + off;
   o->total = total;
   if (off + o->payload_size + 5 != total) return 0; // payload must end exactly at the trailer
@@ -312,7 +320,7 @@ static int parse_mota_at(uint32_t addr, struct mota_min* o) {
 // the current one is encountered first.)
 #define MOTA_MIN_LEN  (8 + MOTA_MFL + 5)
 static uint32_t scan_mota(struct mota_min* o) {
-  uint32_t top = (MOTA_NRF52_STAGE_TOP - MOTA_MIN_LEN) & ~(PAGE - 1);
+  uint32_t top = (g_top - MOTA_MIN_LEN) & ~(PAGE - 1);
   for (uint32_t a = top + PAGE; a > APP_BASE; ) {        // walk page boundaries high -> low
     a -= PAGE;
     uint8_t m4[4]; fl_read(a, m4, 4);
@@ -339,6 +347,31 @@ static int find_body_len(uint32_t* body_len_out) {
   return 0;
 }
 
+// ---- codec 4: the detools patch is the decoded "LZMA alone" stream of the payload -----------------------
+// (Re)start reading the detools patch of `m` from its first byte. Returns its length, 0 if not usable.
+static uint32_t patch_open(const struct mota_min* m) {
+  if (m->codec_id != CODEC_INPLACE_LZMA) return m->payload_size;
+  g_lz.src = fl_ptr(m->payload_addr); g_lz.end = g_lz.src + m->payload_size;   // memory-mapped payload
+  return ota_lzma_begin(&g_lz) == 0 ? g_lz.unpacked : 0;
+}
+
+// The detools in-place patch header: [type<<4 | compression] then memory_size as a detools size varint
+// (6 value bits in the first byte, 7 in each following one, bit 7 = more). Returns 0 if malformed or not an
+// in-place patch (type 1), so a wrong patch is refused before the commit point instead of failing after it.
+static uint32_t patch_memory_size(const struct mota_min* m) {
+  uint8_t b[6]; uint32_t len = patch_open(m), n = len < sizeof(b) ? len : sizeof(b);
+  if (n < 2) return 0;
+  if (m->codec_id == CODEC_INPLACE_LZMA) { if (ota_lzma_read(&g_lz, b, n) != (int32_t)n) return 0; }
+  else fl_read(m->payload_addr, b, n);
+  if (((b[0] >> 4) & 7) != 1) return 0;
+  uint32_t i = 1, v = b[1] & 0x3fu, sh = 6;
+  while (b[i] & 0x80u) {
+    if (++i >= n || sh > 27) return 0;
+    v |= (uint32_t)(b[i] & 0x7fu) << sh; sh += 7;
+  }
+  return v;
+}
+
 // Clear the approval WITHOUT erasing anything: APRV -> 00000000 only clears bits, which NOR flash allows in
 // place. (The old version rewrote the whole page through the cache — erase + program — and a power cut in
 // between wiped the `.mota` header itself, so the journal had nothing left to resume.) The field sits at an
@@ -359,12 +392,14 @@ static void clear_approval(const struct mota_min* o) {
 // (-> DFU) and the journal DONE, so a failed apply never loops.
 static bool run_apply(uint32_t mota_addr, const struct mota_min* m, int resume) {
   struct apply_ctx c;
-  c.patch_addr = m->payload_addr; c.patch_len = m->payload_size; c.patch_pos = 0;
+  c.patch_addr = m->payload_addr; c.patch_len = patch_open(m); c.patch_pos = 0;
+  c.lzma = m->codec_id == CODEC_INPLACE_LZMA;
+  if (!c.patch_len) { gpregret2_set(0xBD); j_finish(); return false; }   // LZMA header not usable
   c.ws_lo = APP_BASE; c.ws_hi = mota_addr;                     // workspace stays strictly below the mota
   c.step = resume ? j_steps_done() : 0; c.jfail = 0;
   g_cache_page = 0; g_cache_dirty = 0;
   int r = detools_apply_patch_in_place_callbacks(dt_mr, dt_mw, dt_me, dt_ss, dt_sg, dt_pr,
-                                                 (size_t)m->payload_size, &c);
+                                                 (size_t)c.patch_len, &c);
   cache_flush();
   if (r < 0) { gpregret2_set(c.jfail ? 0xBB : (0x90 | ((uint32_t)(-r) & 0x0F))); j_finish(); return false; }
   if ((uint32_t)r != m->image_size) { gpregret2_set(0xB6); j_finish(); return false; }   // wrong size
@@ -390,7 +425,9 @@ static void keep_marker(void) {
 // 0xB0 entered (pre-gate) | 0xB1 gate passed (GPREGRET was 0x6A) | 0xB2 no/unapproved mota |
 // 0xB3 full/bad-codec | 0xB4 no body_len | 0xB5 base mismatch | 0x9N detools err N | 0xB6 wrong size |
 // 0xB7 result-hash mismatch | 0xB8 SUCCESS | 0xB9 SUCCESS after resuming an interrupted apply |
-// 0xBA journal names no valid container (abandoned -> DFU) | 0xBB journal full.
+// 0xBA journal names no valid container (abandoned -> DFU) | 0xBB journal full |
+// 0xBC container staged too low (the new image would overlap it; refused before any write) |
+// 0xBD codec 4 whose LZMA header this decoder cannot use (lc/lp/pb, dictionary or size).
 // If status shows 0xB0 -> GPREGRET wasn't 0x6A at the bootloader.
 
 bool ota_delta_resume(void) {
@@ -398,15 +435,24 @@ bool ota_delta_resume(void) {
   // was already cleared, so the journal alone drives this. The base is partly overwritten, so there is no
   // base check: the journal binds us to the exact container (address + image_hash prefix).
   keep_marker();
-  uint32_t ja = j_active();
+  // Low journal first (every older app and every companion), then the high one (only an app that asked for
+  // the high layout ever started it). Reading the high page is harmless on a companion (ExtraFS data): an
+  // active journal needs the MJNL magic, the running marker AND a valid container with the same image hash.
+  uint32_t ja = 0;
+  for (int high = 0; high <= 1 && !ja; high++) { use_layout(high); ja = j_active(); }
   if (!ja) return false;
-  if (gpregret_get() == GPREGRET_OTA_APPLY) gpregret_set(0);
+  uint32_t g = gpregret_get();
+  if (g == GPREGRET_OTA_APPLY || g == GPREGRET_OTA_APPLY_HIGH) gpregret_set(0);
   struct mota_min m;
   uint8_t jh[8]; uint32_t w0 = j_word(8), w1 = j_word(12);
   memcpy(jh, &w0, 4); memcpy(jh + 4, &w1, 4);
-  if (ja < APP_BASE || ja >= MOTA_NRF52_STAGE_TOP || (ja & (PAGE - 1)) || !parse_mota_at(ja, &m)
-      || memcmp(jh, m.image_hash, 8) != 0 || m.is_full || m.codec_id != CODEC_INPLACE) {
-    gpregret2_set(0xBA); j_finish(); return false;               // nothing applicable: give up -> DFU
+  if (ja < APP_BASE || ja >= g_top || (ja & (PAGE - 1)) || !parse_mota_at(ja, &m)
+      || memcmp(jh, m.image_hash, 8) != 0 || m.is_full || !codec_ok(m.codec_id)) {
+    gpregret2_set(0xBA);                                         // nothing applicable: give up -> DFU
+    // Close a low journal so it never loops. A high one is left alone: on a companion that page is ExtraFS
+    // data that only happens to look like a journal, and the bootloader must never write there.
+    if (g_jaddr == MOTA_NRF52_JOURNAL) j_finish();
+    return false;
   }
   return run_apply(ja, &m, 1);
 }
@@ -415,9 +461,11 @@ bool ota_delta_check_and_apply(void) {
   keep_marker();
   gpregret2_set(0xB0);
   if (ota_delta_resume()) return true;              // (normally already handled before check_dfu_mode)
-  if (gpregret_get() != GPREGRET_OTA_APPLY) return false;
+  uint32_t req = gpregret_get();
+  if (req != GPREGRET_OTA_APPLY && req != GPREGRET_OTA_APPLY_HIGH) return false;
   gpregret_set(0);                                  // consume the trigger so we never loop
   gpregret2_set(0xB1);
+  use_layout(req == GPREGRET_OTA_APPLY_HIGH);       // the app says where it staged (ota_layout.h)
 
   struct mota_min m;
   uint32_t mota_addr = scan_mota(&m);
@@ -427,10 +475,14 @@ bool ota_delta_check_and_apply(void) {
   // Any pre-apply rejection clears the approval (this `.mota` is not applicable) and boots normally.
   uint32_t body_len;
   uint8_t base32[32];
-  if (m.is_full || m.codec_id != CODEC_INPLACE) { gpregret2_set(0xB3); goto reject; }
+  if (m.is_full || !codec_ok(m.codec_id))      { gpregret2_set(0xB3); goto reject; }
   if (!find_body_len(&body_len))                { gpregret2_set(0xB4); goto reject; }
   sha256_region(APP_BASE, body_len, base32);
   if (memcmp(base32, m.base_hash, 8) != 0)      { gpregret2_set(0xB5); goto reject; }   // wrong base
+  // the in-place workspace [APP_BASE, APP_BASE + memory_size) must end at/below the container it is read from;
+  // a container staged lower (too large for the space above the workspace) would fail half-way -> DFU
+  { uint32_t mem = patch_memory_size(&m);
+    if (!mem || mota_addr - APP_BASE < mem)      { gpregret2_set(0xBC); goto reject; } }
 
   // ---- commit point, in this order (each step is safe to be cut after):
   //  1. journal: from here on an interruption RESUMES this container (base still intact = step 0)

@@ -17,12 +17,13 @@
 #include <string.h>
 #include "ota_layout.h"
 
-#define FLASH_LEN  MOTA_NRF52_FS_START          // [0, FS_START) is enough (settings/MBR are stubbed)
+#define FLASH_LEN  MOTA_NRF52_FS_START_HIGH     // [0, InternalFS) is enough (settings/MBR are stubbed)
 static uint8_t  FLASH[FLASH_LEN];
 static uint32_t g_gpregret;
 static uint16_t g_bank0, g_crc; static uint32_t g_size; static int g_committed;
 
 void     otah_read(uint32_t a, void* d, uint32_t n)        { memcpy(d, FLASH + a, n); }
+const uint8_t* otah_ptr(uint32_t a) { return FLASH + a; }
 void     otah_erase(uint32_t page)                         { memset(FLASH + page, 0xFF, MOTA_NRF52_FLASH_PAGE); }
 void     otah_write_words(uint32_t a, const uint32_t* s, uint32_t nw) {
     uint32_t* dst = (uint32_t*)(FLASH + a);
@@ -44,7 +45,10 @@ static long load(const char* path, uint8_t** out) {
 static void hex8(const uint8_t* p) { for (int i = 0; i < 8; i++) printf("%02x", p[i]); }
 
 int main(int argc, char** argv) {
-    if (argc != 4) { fprintf(stderr, "usage: apply_sim <base.img> <delta.mota> <expected_new.img>\n"); return 2; }
+    if (argc != 4 && argc != 5) { fprintf(stderr, "usage: apply_sim <base.img> <delta.mota> <expected_new.img> [high]\n"); return 2; }
+    const int high = argc == 5 && strcmp(argv[4], "high") == 0;
+    const uint32_t stage_top = high ? MOTA_NRF52_STAGE_TOP_HIGH : MOTA_NRF52_STAGE_TOP;
+    use_layout(high);
     uint8_t *base, *mota, *expect;
     long base_n = load(argv[1], &base), mota_n = load(argv[2], &mota), exp_n = load(argv[3], &expect);
 
@@ -53,16 +57,16 @@ int main(int argc, char** argv) {
     memcpy(FLASH + MOTA_NRF52_APP_BASE, base, base_n);                       // running image at APP_BASE
 
     // stage the .mota bottom-aligned below FS_START, page-aligned (mirrors OtaStoreFlashNrf52)
-    uint32_t write_start = (uint32_t)((MOTA_NRF52_STAGE_TOP - mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
+    uint32_t write_start = (uint32_t)((stage_top - mota_n) & ~(MOTA_NRF52_FLASH_PAGE - 1));
     if (write_start < MOTA_NRF52_APP_BASE + base_n) { fprintf(stderr, "mota overlaps app!\n"); return 2; }
     memcpy(FLASH + write_start, mota, mota_n);
     // the app writes APRV into the staged manifest's approval field before reset — do the same here
     static const uint8_t APRV4[4] = {'A','P','R','V'};
     memcpy(FLASH + write_start + 8 + 229, APRV4, 4);   // approval @ manifest offset 229 (fixed layout v3)
-    g_gpregret = GPREGRET_OTA_APPLY;
+    g_gpregret = high ? GPREGRET_OTA_APPLY_HIGH : GPREGRET_OTA_APPLY;
 
-    printf("== layout ==\n  APP_BASE=0x%X base=%ld bytes (ends 0x%lX)\n  FS_START=0x%X  mota=%ld bytes @0x%X\n",
-           MOTA_NRF52_APP_BASE, base_n, MOTA_NRF52_APP_BASE + base_n, MOTA_NRF52_FS_START, mota_n, write_start);
+    printf("== layout (%s) ==\n  APP_BASE=0x%X base=%ld bytes (ends 0x%lX)\n  STAGE_TOP=0x%X  mota=%ld bytes @0x%X\n",
+           high ? "high" : "low", MOTA_NRF52_APP_BASE, base_n, MOTA_NRF52_APP_BASE + base_n, stage_top, mota_n, write_start);
 
     // ---- step-by-step diagnostics (the static internals) ----
     uint32_t body_len = 0;
@@ -83,11 +87,13 @@ int main(int argc, char** argv) {
     // ---- instrumented apply (mirrors ota_delta_check_and_apply's destructive step) ----
     printf("== in-place apply ==\n");
     struct apply_ctx c;
-    c.patch_addr = m.payload_addr; c.patch_len = m.payload_size; c.patch_pos = 0;
+    c.patch_addr = m.payload_addr; c.patch_len = patch_open(&m); c.patch_pos = 0;   // codec 4: LZMA-decoded
+    c.lzma = m.codec_id == CODEC_INPLACE_LZMA;
     c.ws_lo = MOTA_NRF52_APP_BASE; c.ws_hi = found; c.step = 0;     // workspace = [APP_BASE, mota_addr)
-    printf("  workspace=[0x%X,0x%X)=%u bytes  patch=%u bytes\n", c.ws_lo, c.ws_hi, c.ws_hi - c.ws_lo, m.payload_size);
+    printf("  workspace=[0x%X,0x%X)=%u bytes  payload=%u bytes  patch=%u bytes%s\n", c.ws_lo, c.ws_hi, c.ws_hi - c.ws_lo,
+           m.payload_size, c.patch_len, c.lzma ? " (LZMA-decoded)" : "");
     int r = detools_apply_patch_in_place_callbacks(dt_mr, dt_mw, dt_me, dt_ss, dt_sg, dt_pr,
-                                                   (size_t)m.payload_size, &c);
+                                                   (size_t)c.patch_len, &c);
     cache_flush();
     printf("  detools returned r=%d  (expected image_size=%u)\n", r, m.image_size);
     int ok = 0;

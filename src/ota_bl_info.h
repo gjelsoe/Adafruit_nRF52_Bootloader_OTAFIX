@@ -37,5 +37,8 @@ typedef struct {
 // Power-safe apply: progress is journalled at MOTA_NRF52_JOURNAL and an interrupted apply resumes on the
 // next boot. The app must stage below MOTA_NRF52_STAGE_TOP (it always does from this version on).
 #define MOTA_BL_FEAT_JOURNAL  0x01u
+// High staging: accepts GPREGRET_OTA_APPLY_HIGH (0x6B) = a container staged below MOTA_NRF52_STAGE_TOP_HIGH
+// (0xEC000) with its journal at MOTA_NRF52_JOURNAL_HIGH. Only for builds that keep 0xD4000..0xED000 free.
+#define MOTA_BL_FEAT_HIGH_STAGE 0x02u
 
 #endif // OTA_BL_INFO_H_

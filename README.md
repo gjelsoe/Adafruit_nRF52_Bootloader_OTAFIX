@@ -50,9 +50,27 @@
 This build also applies MeshCore over-the-air delta updates (`.mota`, detools in-place) staged by the
 MeshCore firmware below the filesystem. Progress is journalled in the page just below `0xD4000`
 (`MOTA_NRF52_JOURNAL`, 0xD3000): an apply interrupted by a power cut resumes on the next power-up, and the
-bootloader never jumps into a half-patched app. Capability marker `MOTABLDR` advertises
-`features = MOTA_BL_FEAT_JOURNAL`. Host tests: `cd test && make check` and the power-cut sweep
-`./powerloss_sim <base.img> <delta.mota> <new.img> [uf2_crc0] [double]`.
+bootloader never jumps into a half-patched app.
+
+**High staging (repeater/sensor).** Builds without ExtraFS keep `0xD4000..0xED000` free, so their app may
+stage a `.mota` up to the page below InternalFS and request the apply with `GPREGRET = 0x6B` (instead of
+`0x6A`). The journal is then the page `0xEC000`. That gives 188,416 B for a staged delta instead of 86,016 B.
+The bootloader uses the high layout only when the app asks for it (or a high journal is already running), so a
+companion's ExtraFS is never scanned for an apply, erased or written. A container staged so low that the apply
+workspace would reach it is refused before any write (`blrc` `0xBC`).
+
+**LZMA-wrapped deltas (codec 4).** The in-place patch may arrive wrapped in "LZMA alone" (lc=0, lp=0, pb=0,
+4 KB dictionary, real size in the header), about half the size of the plain (CRLE) patch. `src/ota_lzma.c` is a
+small decoder fixed to those settings (~1.2 KB of code, ~8.6 KB of RAM while applying); the patch is decoded
+from the staged container as detools reads it, also when an interrupted apply resumes. A header the decoder
+cannot use is refused before any write (`blrc` `0xBD`). Builds need GCC 13 or newer: with GCC 12 the Heltec
+T114 no longer fits (CI uses 14.2).
+
+Capability marker `MOTABLDR` advertises `features = MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE` and
+`codec_mask = 0x14` (codecs 2 and 4).
+Host tests: `cd test && make check`; the power-cut sweep
+`./powerloss_sim <base.img> <delta.mota> <new.img> [uf2_crc0] [double] [high]`; and
+`./layout_test <base.img> <delta.mota> <new.img>` (each request stays in its own layout).
 
 ## Boards supported
 - Elecrow ThinkNode M1

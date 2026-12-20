@@ -26,7 +26,7 @@
 #include "ota_layout.h"
 
 // ----- simulated flash + a pre-apply SNAPSHOT used to model the LTO stale read -----
-#define FLASH_LEN  MOTA_NRF52_FS_START
+#define FLASH_LEN  MOTA_NRF52_FS_START_HIGH   // up to InternalFS: resume also reads the high journal page
 static uint8_t  FLASH[FLASH_LEN];
 static uint8_t  SNAPSHOT[FLASH_LEN];     // pre-apply copy; served for workspace reads in stale mode
 static int      g_stale = 0;             // 1 => a workspace read returns the snapshot (THE LTO BUG)
@@ -34,6 +34,8 @@ static uint32_t g_ws_lo, g_ws_hi;        // workspace = [APP_BASE, mota_addr); t
 static uint32_t g_gpregret;
 static uint16_t g_bank0, g_crc; static uint32_t g_size; static int g_committed;
 
+// the payload (incl. a codec-4 LZMA stream) is read in place; it is never written during an apply
+const uint8_t* otah_ptr(uint32_t a) { return FLASH + a; }
 void otah_read(uint32_t a, void* d, uint32_t n) {
     memcpy(d, FLASH + a, n);
     if (g_stale) {
