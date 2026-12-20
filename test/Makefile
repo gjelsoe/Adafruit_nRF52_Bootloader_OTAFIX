@@ -51,7 +51,7 @@ check: apply_sim readback_test powerloss_sim layout_test bl_update_test
 	./layout_test vectors_big/base.img vectors_big/delta.mota vectors_big/new.img
 	@echo
 	@echo "== codec 5: a bootloader image, copied by the MBR =="
-	./bl_update_test vectors_bl/bl_t096.img
+	./bl_update_test vectors_bl/bl_t096.img vectors_bl/bl_t096_page_uf2.mota
 	@echo
 	@echo "== codec 4: the same deltas wrapped in LZMA (ota_lzma.c) =="
 	./apply_sim vectors_big_lzma/base.img vectors_big_lzma/delta.mota vectors_big_lzma/new.img

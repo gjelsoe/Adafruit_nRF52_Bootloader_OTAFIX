@@ -1,7 +1,10 @@
 // Bootloader images over OTA (codec 5): runs the REAL ota_delta_check_and_apply() on a RAM flash that holds
 // the whole chip (app, staging, the running bootloader at 0xF4000) with a stubbed MBR COPY_BL.
 //
-//   bl_update_test <bootloader_region.img>
+//   bl_update_test <bootloader_region.img> [package.mota]
+//
+// With a package (e.g. built by the push page from a bootloader .hex/.uf2), it is staged as-is in both layouts
+// and must be handed to the MBR, leaving exactly its image in the bootloader region.
 //
 // The image is a real bootloader region (0xF4000..0xFE000) with the extended capability marker. The "new"
 // bootloader is the same image with one byte changed in its unused 0xFF gap (a different image, same board).
@@ -104,7 +107,7 @@ static void expect_refused(const char* what, const uint8_t* image, struct opts o
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) { fprintf(stderr, "usage: bl_update_test <bootloader_region.img>\n"); return 2; }
+  if (argc != 2 && argc != 3) { fprintf(stderr, "usage: bl_update_test <bootloader_region.img> [package.mota]\n"); return 2; }
   FILE* f = fopen(argv[1], "rb");
   if (!f || fread(cur, 1, sizeof(cur), f) != sizeof(cur)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
   fclose(f);
@@ -153,6 +156,24 @@ int main(int argc, char** argv) {
     expect_refused("new bootloader could not apply in-place deltas: C2", b, ok, 0xC2); }
   { static uint8_t b[sizeof(nxt)]; memcpy(b, nxt, sizeof b); b[mo] = 'X';
     expect_refused("no capability marker (stock bootloader): C2", b, ok, 0xC2); }
+
+  if (argc == 3) {
+    FILE* g = fopen(argv[2], "rb");
+    static uint8_t pkg[64 * 1024]; size_t n = g ? fread(pkg, 1, sizeof pkg, g) : 0; if (g) fclose(g);
+    const uint32_t bc = (MOTA_BL_IMAGE_PAD + MOTA_NRF52_BL_IMAGE_SIZE + 1023) / 1024;
+    const uint8_t* want = pkg + 8 + MOTA_MFL + bc * 8 + MOTA_BL_IMAGE_PAD;
+    if (n != 8 + MOTA_MFL + bc * 8 + MOTA_BL_IMAGE_PAD + MOTA_NRF52_BL_IMAGE_SIZE + 5) { printf("FAIL: %s is not a bootloader package\n", argv[2]); return 1; }
+    for (int high = 0; high <= 1; high++) {
+      printf("%s (%s layout): handed to the MBR\n", argv[2], high ? "high" : "low");
+      fresh();
+      const uint32_t at = ((high ? MOTA_NRF52_STAGE_TOP_HIGH : MOTA_NRF52_STAGE_TOP) - (uint32_t)n) & ~(MOTA_NRF52_FLASH_PAGE - 1);
+      memcpy(FLASH + at, pkg, n); memcpy(FLASH + at + 8 + 229, APRV, 4);   // approved, as the app does
+      if (memcmp(want, cur, sizeof(cur)) == 0) { printf("  (same image as the running one: expecting C4)\n");
+        CHECK(!run(high ? GPREGRET_OTA_APPLY_HIGH : GPREGRET_OTA_APPLY) && g_gpregret2_host == 0xC4, "rc %02X", g_gpregret2_host); continue; }
+      CHECK(run(high ? GPREGRET_OTA_APPLY_HIGH : GPREGRET_OTA_APPLY), "not copied (rc %02X)", g_gpregret2_host);
+      CHECK(memcmp(FLASH + MOTA_NRF52_BL_START, want, MOTA_NRF52_BL_IMAGE_SIZE) == 0, "region is not the package image");
+    }
+  }
 
   printf("%s\n", fails ? "FAIL" : "PASS: bootloader images are copied only when they fit this board");
   return fails ? 1 : 0;
