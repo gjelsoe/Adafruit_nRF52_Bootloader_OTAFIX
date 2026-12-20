@@ -337,6 +337,11 @@ CFLAGS += -DBLEDIS_FW_VERSION='"$(GIT_VERSION) $(SD_NAME) $(SD_VERSION)"'
 
 _VER = $(subst ., ,$(word 1, $(subst -, ,$(GIT_VERSION))))
 CFLAGS += -DMK_BOOTLOADER_VERSION='($(word 1,$(_VER)) << 16) + ($(word 2,$(_VER)) << 8) + $(word 3,$(_VER))'
+# SoftDevice this bootloader is built for, in its OTA capability marker (ota_bl_info.h): 6.1.1 -> 0x0611
+# Board name in the OTA capability marker: a bootloader image sent over the air must name the same board
+CFLAGS += -DMOTA_BOARD_NAME='"$(BOARD)"'
+_SDV = $(subst ., ,$(SD_VERSION))
+CFLAGS += -DMOTA_SD_VERSION='(($(word 1,$(_SDV)) << 8) + ($(word 2,$(_SDV)) << 4) + $(word 3,$(_SDV)))'
 
 # Debug option use RTT for printf
 ifeq ($(DEBUG), 1)

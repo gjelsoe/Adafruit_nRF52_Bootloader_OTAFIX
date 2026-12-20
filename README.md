@@ -63,14 +63,26 @@ workspace would reach it is refused before any write (`blrc` `0xBC`).
 4 KB dictionary, real size in the header), about half the size of the plain (CRLE) patch. `src/ota_lzma.c` is a
 small decoder fixed to those settings (~1.2 KB of code, ~8.6 KB of RAM while applying); the patch is decoded
 from the staged container as detools reads it, also when an interrupted apply resumes. A header the decoder
-cannot use is refused before any write (`blrc` `0xBD`). Builds need GCC 13 or newer: with GCC 12 the Heltec
-T114 no longer fits (CI uses 14.2).
+cannot use is refused before any write (`blrc` `0xBD`).
 
-Capability marker `MOTABLDR` advertises `features = MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE` and
-`codec_mask = 0x14` (codecs 2 and 4).
+**Bootloader images (codec 5).** A full `.mota` may carry a new bootloader: the whole region
+`0xF4000..0xFE000` (40 KB) behind 3 zero bytes, so it sits word aligned in the staged container. Before
+anything is written the bootloader checks the image hash, the vector table (stack in RAM, reset handler in the
+bootloader region) and the image's own `MOTABLDR` marker: same board name (`make BOARD=...`, not the USB
+VID/PID, which boards share) and SoftDevice, and the new bootloader must still apply format 3 in-place deltas
+with a journal. It then clears the approval and lets the MBR copy the image (`SD_MBR_COMMAND_COPY_BL`), which
+finishes the copy across a power cut and starts the new bootloader. The app is not touched; it boots again
+afterwards. Result codes: `0xC0` handed to the MBR, `0xC1` image unusable, `0xC2` other board or SoftDevice
+or not OTA capable, `0xC3` the MBR refused, `0xC4` same bootloader as running.
+
+Builds need GCC 14 or newer: with GCC 13 the Heltec T114 no longer fits (CI uses 14.2).
+
+Capability marker `MOTABLDR` advertises `features = JOURNAL | HIGH_STAGE | EXT`, `codec_mask = 0x34` (codecs
+2, 4 and 5) and, after the original 16 bytes, the SoftDevice version, bootloader version and board name.
 Host tests: `cd test && make check`; the power-cut sweep
 `./powerloss_sim <base.img> <delta.mota> <new.img> [uf2_crc0] [double] [high]`; and
-`./layout_test <base.img> <delta.mota> <new.img>` (each request stays in its own layout).
+`./layout_test <base.img> <delta.mota> <new.img>` (each request stays in its own layout); and
+`./bl_update_test <bootloader_region.img>` (codec 5 checks and the MBR hand-over).
 
 ## Boards supported
 - Elecrow ThinkNode M1

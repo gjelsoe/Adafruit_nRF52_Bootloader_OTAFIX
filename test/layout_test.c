@@ -23,6 +23,7 @@ static uint32_t g_gpregret; static uint16_t g_bank0, g_crc; static uint32_t g_si
 
 void     otah_read(uint32_t a, void* d, uint32_t n)        { memcpy(d, FLASH + a, n); }
 const uint8_t* otah_ptr(uint32_t a) { return FLASH + a; }
+uint32_t otah_mbr_copy_bl(uint32_t src, uint32_t words) { (void)src; (void)words; return 1; }   // codec 5 not used here
 void     otah_erase(uint32_t page)                         { memset(FLASH + page, 0xFF, MOTA_NRF52_FLASH_PAGE); }
 void     otah_write_words(uint32_t a, const uint32_t* s, uint32_t nw) {
   uint32_t* d = (uint32_t*)(FLASH + a); for (uint32_t i = 0; i < nw; i++) d[i] &= s[i];

@@ -29,7 +29,12 @@ layout_test: layout_test.c $(SRC)/ota_delta.c $(SRC)/ota_lzma.c $(SRC)/detools/d
              $(SRC)/ota_delta.h $(SRC)/ota_layout.h
 	$(CC) $(CFLAGS) -DOTA_DELTA_HOST_TEST $(INC) layout_test.c $(SRC)/detools/detools.c $(SRC)/sha256.c $(SRC)/ota_lzma.c -o $@
 
-check: apply_sim readback_test powerloss_sim layout_test
+# Bootloader images (codec 5): checks before the MBR copy, both layouts, refusals leave everything untouched.
+bl_update_test: bl_update_test.c $(SRC)/ota_delta.c $(SRC)/ota_lzma.c $(SRC)/detools/detools.c $(SRC)/sha256.c \
+                $(SRC)/ota_delta.h $(SRC)/ota_layout.h $(SRC)/ota_bl_info.h
+	$(CC) $(CFLAGS) -DOTA_DELTA_HOST_TEST $(INC) bl_update_test.c $(SRC)/detools/detools.c $(SRC)/sha256.c $(SRC)/ota_lzma.c -o $@
+
+check: apply_sim readback_test powerloss_sim layout_test bl_update_test
 	./apply_sim vectors/base.img vectors/delta.mota vectors/new.img
 	@echo
 	./readback_test
@@ -45,6 +50,9 @@ check: apply_sim readback_test powerloss_sim layout_test
 	./layout_test vectors/base.img vectors/delta.mota vectors/new.img
 	./layout_test vectors_big/base.img vectors_big/delta.mota vectors_big/new.img
 	@echo
+	@echo "== codec 5: a bootloader image, copied by the MBR =="
+	./bl_update_test vectors_bl/bl_t096.img
+	@echo
 	@echo "== codec 4: the same deltas wrapped in LZMA (ota_lzma.c) =="
 	./apply_sim vectors_big_lzma/base.img vectors_big_lzma/delta.mota vectors_big_lzma/new.img
 	./powerloss_sim vectors_lzma/base.img vectors_lzma/delta.mota vectors_lzma/new.img 1 1
@@ -53,6 +61,6 @@ check: apply_sim readback_test powerloss_sim layout_test
 	./layout_test vectors_big_lzma/base.img vectors_big_lzma/delta.mota vectors_big_lzma/new.img
 
 clean:
-	rm -f apply_sim readback_test powerloss_sim layout_test
+	rm -f apply_sim readback_test powerloss_sim layout_test bl_update_test
 
 .PHONY: check clean

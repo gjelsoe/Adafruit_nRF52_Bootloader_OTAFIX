@@ -9,16 +9,36 @@
 #include <string.h>
 #include <stdint.h>
 
+#ifdef OTA_DELTA_HOST_TEST            // the device build gets these from board.h / the Makefile
+  #ifndef MOTA_BOARD_NAME
+    #define MOTA_BOARD_NAME       "heltec_t096"
+  #endif
+  #ifndef MOTA_SD_VERSION
+    #define MOTA_SD_VERSION       0x0611
+  #endif
+  #ifndef MK_BOOTLOADER_VERSION
+    #define MK_BOOTLOADER_VERSION ((0 << 16) + (9 << 8) + 2)
+  #endif
+#else
+  #include "nrf_mbr.h"                // SD_MBR_COMMAND_COPY_BL (bootloader images, codec 5)
+#endif
+
 // Capability marker the running MeshCore app scans for (see ota_bl_info.h). `used` + the reference in
 // ota_delta_check_and_apply() keep it through -ffunction/data-sections, --gc-sections and -flto.
 __attribute__((used)) const mota_bl_info_t g_mota_bl_info = {
   { MOTA_BL_MAGIC0, MOTA_BL_MAGIC1, MOTA_BL_MAGIC2, MOTA_BL_MAGIC3,
     MOTA_BL_MAGIC4, MOTA_BL_MAGIC5, MOTA_BL_MAGIC6, MOTA_BL_MAGIC7 },
   MOTA_BL_APPLY_ABI,
-  (uint16_t)((1u << 2) | (1u << 4)),  // in-place deltas: plain (codec 2) and LZMA-wrapped (codec 4)
-  MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE,   // power-safe resume; low (0x6A) or high (0x6B) staging
+  // in-place deltas: plain (codec 2), LZMA-wrapped (codec 4); bootloader images (codec 5)
+  (uint16_t)((1u << 2) | (1u << 4) | (1u << MOTA_CODEC_BL_IMAGE)),
+  MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE | MOTA_BL_FEAT_EXT,
   { 0, 0, 0 },
+  MOTA_SD_VERSION,
+  0,
+  MK_BOOTLOADER_VERSION,
+  MOTA_BOARD_NAME,                                      // from the Makefile: BOARD
 };
+_Static_assert(sizeof(MOTA_BOARD_NAME) <= MOTA_BL_BOARD_LEN, "board name too long for the marker");
 
 // ---- `.mota` / EndF on-wire constants (mirror of src/helpers/ota/OtaFormat.h, C-friendly) ---------
 static const uint8_t MAGIC[4]    = { 'm','O','T','A' };
@@ -49,6 +69,8 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
   extern const uint8_t* otah_ptr(uint32_t addr);
   static void     fl_read(uint32_t a, void* d, uint32_t n)            { otah_read(a, d, n); }
   static const volatile uint8_t* fl_ptr(uint32_t a)                  { return otah_ptr(a); }
+  extern uint32_t otah_mbr_copy_bl(uint32_t src, uint32_t words);    // test: records/performs the copy
+  static uint32_t mbr_copy_bl(uint32_t src, uint32_t words)          { return otah_mbr_copy_bl(src, words); }
   static void     fl_erase(uint32_t page)                            { otah_erase(page); }
   static void     fl_write_words(uint32_t a, const uint32_t* s, uint32_t nw) { otah_write_words(a, s, nw); }
   static uint32_t gpregret_get(void)                                 { return otah_gpregret_get(); }
@@ -77,6 +99,17 @@ static const uint8_t APRV[4]     = { 'A','P','R','V' };
     for (uint32_t i = 0; i < n; i++) o[i] = s[i];
   }
   static const volatile uint8_t* fl_ptr(uint32_t a)                  { return (const volatile uint8_t*)(uintptr_t)a; }
+  _Static_assert(MOTA_NRF52_BL_START == BOOTLOADER_REGION_START &&
+                 MOTA_NRF52_BL_END == BOOTLOADER_MBR_PARAMS_PAGE_ADDRESS, "bootloader region (ota_layout.h)");
+  // Ask the MBR to replace the bootloader with `words` words from `src` (power-safe: the MBR keeps the request
+  // in its parameter page and finishes after a reset). On success it does not return: it starts the new one.
+  static uint32_t mbr_copy_bl(uint32_t src, uint32_t words) {
+    sd_mbr_command_t c;
+    c.command = SD_MBR_COMMAND_COPY_BL;
+    c.params.copy_bl.bl_src = (uint32_t*)(uintptr_t)src;
+    c.params.copy_bl.bl_len = words;
+    return sd_mbr_command(&c);
+  }
   static void     fl_erase(uint32_t page)                            { nrfx_nvmc_page_erase(page); }
   static void     fl_write_words(uint32_t a, const uint32_t* s, uint32_t nw) { nrfx_nvmc_words_write(a, s, nw); }
   static uint32_t gpregret_get(void)                                 { return NRF_POWER->GPREGRET; }
@@ -427,7 +460,9 @@ static void keep_marker(void) {
 // 0xB7 result-hash mismatch | 0xB8 SUCCESS | 0xB9 SUCCESS after resuming an interrupted apply |
 // 0xBA journal names no valid container (abandoned -> DFU) | 0xBB journal full |
 // 0xBC container staged too low (the new image would overlap it; refused before any write) |
-// 0xBD codec 4 whose LZMA header this decoder cannot use (lc/lp/pb, dictionary or size).
+// 0xBD codec 4 whose LZMA header this decoder cannot use (lc/lp/pb, dictionary or size) |
+// codec 5 (bootloader image): 0xC0 handed to the MBR | 0xC1 image unusable (size/pad/hash/vectors) |
+// 0xC2 not for this board/SoftDevice or it could not apply OTA | 0xC3 the MBR refused | 0xC4 already running.
 // If status shows 0xB0 -> GPREGRET wasn't 0x6A at the bootloader.
 
 bool ota_delta_resume(void) {
@@ -457,6 +492,45 @@ bool ota_delta_resume(void) {
   return run_apply(ja, &m, 1);
 }
 
+// ---- codec 5: a bootloader image (ota_bl_info.h), copied into place by the MBR ----------------------
+// Read the marker of a bootloader image in flash at [a, a + MOTA_NRF52_BL_IMAGE_SIZE). 0 if none.
+static uint32_t bl_marker_at(uint32_t a) {
+  const uint32_t end = a + MOTA_NRF52_BL_IMAGE_SIZE - sizeof(mota_bl_info_t);
+  for (; a <= end; a++) {
+    if (*fl_ptr(a) != MOTA_BL_MAGIC0) continue;
+    mota_bl_info_t i; fl_read(a, &i, 8);
+    if (memcmp(i.magic, g_mota_bl_info.magic, 8) == 0) return a;
+  }
+  return 0;
+}
+// Everything a bootloader image must pass before the MBR may copy it. 0 = ok, else the blrc code:
+// 0xC1 not a usable image (size, pad, alignment, hash, vector table) | 0xC2 not for this board/SoftDevice or
+// it could not apply OTA updates | 0xC4 identical to the running bootloader (nothing to do).
+static uint32_t bl_image_check(const struct mota_min* m) {
+  const uint32_t img = m->payload_addr + MOTA_BL_IMAGE_PAD;
+  if (!m->is_full || m->image_size != MOTA_NRF52_BL_IMAGE_SIZE || (img & 3u)
+      || m->payload_size != MOTA_BL_IMAGE_PAD + MOTA_NRF52_BL_IMAGE_SIZE) return 0xC1;
+  for (uint32_t i = 0; i < MOTA_BL_IMAGE_PAD; i++) if (*fl_ptr(m->payload_addr + i)) return 0xC1;
+  uint8_t h[32];
+  sha256_region(img, MOTA_NRF52_BL_IMAGE_SIZE, h);
+  if (memcmp(h, m->image_hash, 32) != 0) return 0xC1;
+  uint32_t v[2]; fl_read(img, v, 8);                  // initial stack pointer in RAM, reset handler inside it
+  if (v[0] <= 0x20000000u || v[0] > 0x20040000u || !(v[1] & 1u)
+      || (v[1] & ~1u) < MOTA_NRF52_BL_START || (v[1] & ~1u) >= MOTA_NRF52_BL_END) return 0xC1;
+  // the image must carry a marker for this board and SoftDevice, and keep applying OTA updates (format and
+  // in-place deltas) — otherwise a node out of reach would lose its only way back
+  uint32_t ma = bl_marker_at(img);
+  if (!ma) return 0xC2;
+  mota_bl_info_t i; fl_read(ma, &i, sizeof(i));
+  if (!(i.features & MOTA_BL_FEAT_EXT) || memcmp(i.board, g_mota_bl_info.board, MOTA_BL_BOARD_LEN) != 0
+      || i.sd_version != g_mota_bl_info.sd_version || i.apply_abi < MOTA_FORMAT_VER
+      || !(i.codec_mask & (1u << CODEC_INPLACE)) || !(i.features & MOTA_BL_FEAT_JOURNAL)) return 0xC2;
+  for (uint32_t k = 0; k < MOTA_NRF52_BL_IMAGE_SIZE; k += 4) {   // identical to what runs: nothing to copy
+    if (*(const volatile uint32_t*)fl_ptr(img + k) != *(const volatile uint32_t*)fl_ptr(MOTA_NRF52_BL_START + k)) return 0;
+  }
+  return 0xC4;
+}
+
 bool ota_delta_check_and_apply(void) {
   keep_marker();
   gpregret2_set(0xB0);
@@ -470,6 +544,18 @@ bool ota_delta_check_and_apply(void) {
   struct mota_min m;
   uint32_t mota_addr = scan_mota(&m);
   if (!mota_addr || !m.approved) { gpregret2_set(0xB2); return false; }   // nothing staged / not approved
+
+  if (m.codec_id == MOTA_CODEC_BL_IMAGE) {          // a new bootloader (codec 5)
+    uint32_t rc = bl_image_check(&m);
+    if (rc) { gpregret2_set(rc); goto reject; }
+    // Consume the approval first: from here the MBR owns the copy (it finishes it after a reset); the GPREGRET
+    // path never starts it again. The app is not touched.
+    clear_approval(&m);
+    gpregret2_set(0xC0);
+    mbr_copy_bl(m.payload_addr + MOTA_BL_IMAGE_PAD, MOTA_NRF52_BL_IMAGE_SIZE / 4);
+    gpregret2_set(0xC3);                            // only reached if the MBR refused: boot the app as it is
+    return false;
+  }
 
   // base check (non-destructive): the running image's body must hash to the delta's base_hash.
   // Any pre-apply rejection clears the approval (this `.mota` is not applicable) and boots normally.

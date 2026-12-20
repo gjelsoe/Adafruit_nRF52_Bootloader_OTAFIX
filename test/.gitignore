@@ -4,3 +4,5 @@ apply_sim_lto
 readback_test
 *.o
 powerloss_sim
+layout_test
+bl_update_test

@@ -41,4 +41,10 @@
 #define MOTA_NRF52_STAGE_TOP_HIGH  MOTA_NRF52_JOURNAL_HIGH
 #define GPREGRET_OTA_APPLY_HIGH    0x6Bu
 
+// Bootloader region (nRF52840 Adafruit layout) — what a bootloader image (codec 5, ota_bl_info.h) replaces:
+// [BL_START, BL_END) incl. the board config at 0xFDC00; BL_END is the MBR parameter page.
+#define MOTA_NRF52_BL_START        0x000F4000u
+#define MOTA_NRF52_BL_END          0x000FE000u
+#define MOTA_NRF52_BL_IMAGE_SIZE   (MOTA_NRF52_BL_END - MOTA_NRF52_BL_START)          // 40 KB
+
 #endif // OTA_LAYOUT_H_

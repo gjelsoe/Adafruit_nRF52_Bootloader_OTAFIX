@@ -36,6 +36,7 @@ static uint16_t g_bank0, g_crc; static uint32_t g_size; static int g_committed;
 
 // the payload (incl. a codec-4 LZMA stream) is read in place; it is never written during an apply
 const uint8_t* otah_ptr(uint32_t a) { return FLASH + a; }
+uint32_t otah_mbr_copy_bl(uint32_t src, uint32_t words) { (void)src; (void)words; return 1; }   // codec 5 not used here
 void otah_read(uint32_t a, void* d, uint32_t n) {
     memcpy(d, FLASH + a, n);
     if (g_stale) {

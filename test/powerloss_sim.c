@@ -21,6 +21,7 @@ static long g_ops, g_cut; static jmp_buf g_pl;
 static void op(void) { ++g_ops; if (g_cut && g_ops >= g_cut) longjmp(g_pl, 1); }
 void otah_read(uint32_t a, void* d, uint32_t n) { memcpy(d, FLASH + a, n); }
 const uint8_t* otah_ptr(uint32_t a) { return FLASH + a; }
+uint32_t otah_mbr_copy_bl(uint32_t src, uint32_t words) { (void)src; (void)words; return 1; }   // codec 5 not used here
 void otah_erase(uint32_t page) { op(); memset(FLASH + page, 0xFF, MOTA_NRF52_FLASH_PAGE); }
 void otah_write_words(uint32_t a, const uint32_t* s, uint32_t nw) { op(); uint32_t* d = (uint32_t*)(FLASH + a); for (uint32_t i = 0; i < nw; i++) d[i] &= s[i]; }
 uint32_t otah_gpregret_get(void) { return g_gpregret; }
