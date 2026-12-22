@@ -84,7 +84,7 @@ finishes the copy across a power cut and starts the new bootloader. The app is n
 afterwards. Result codes: `0xC0` handed to the MBR, `0xC1` image unusable, `0xC2` other board or SoftDevice
 or not OTA capable, `0xC3` the MBR refused, `0xC4` same bootloader as running.
 
-Builds need GCC 14 or newer: with GCC 13 the Heltec T114 no longer fits (CI uses 14.2).
+Builds need GCC 14 or newer: with GCC 13 the Heltec T114 no longer fits (CI uses 15.2).
 
 Capability marker `MOTABLDR` advertises `features = JOURNAL | HIGH_STAGE | EXT`, `codec_mask = 0x34` (codecs
 2, 4 and 5) and, after the original 16 bytes, the SoftDevice version, bootloader version and board name.
