@@ -154,6 +154,10 @@ int main(int argc, char** argv) {
     expect_refused("marker without board/SoftDevice fields: C2", b, ok, 0xC2); }
   { static uint8_t b[sizeof(nxt)]; memcpy(b, nxt, sizeof b); b[mo + 10] &= (uint8_t)~(1u << 2);
     expect_refused("new bootloader could not apply in-place deltas: C2", b, ok, 0xC2); }
+  { static uint8_t b[sizeof(nxt)]; memcpy(b, nxt, sizeof b); b[mo + 10] &= (uint8_t)~(1u << 5);
+    expect_refused("new bootloader could not take the next bootloader: C2", b, ok, 0xC2); }
+  { static uint8_t b[sizeof(nxt)]; memcpy(b, nxt, sizeof b); b[mo + 10] = 0x05; b[mo + 12] = 0x0E;   // QSPI|CEILING|BOOT
+    expect_refused("other OTAFIX fork's marker (byte 12 = storage flags): C2", b, ok, 0xC2); }
   { static uint8_t b[sizeof(nxt)]; memcpy(b, nxt, sizeof b); b[mo] = 'X';
     expect_refused("no capability marker (stock bootloader): C2", b, ok, 0xC2); }
 

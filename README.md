@@ -47,6 +47,15 @@
 
 ## MeshCore `.mota` in-place OTA apply (power-safe)
 
+> **Credit.** The in-place `.mota` apply started as vk496's (Valentin Kivachuk Burda) `feature/ota-delta-apply`
+> bootloader branch, which this work is built on. mikecarper has developed that branch much further in
+> parallel ([`mikecarper/Adafruit_nRF52_Bootloader_OTAFIX` `feature/ota-delta-apply`](https://github.com/mikecarper/Adafruit_nRF52_Bootloader_OTAFIX/tree/feature/ota-delta-apply):
+> QSPI, SD and hybrid staging, bootloader updates, Bluetooth DFU recovery and many boards). The two are
+> separate developments and **not compatible**: both use the `MOTABLDR` magic, but byte 12, GPREGRET `0x6B`,
+> GPREGRET2 and the bootloader-update package mean different things. Use this bootloader with this MeshCore
+> fork. Its marker is recognised by codec bit 4 (that fork never sets it); a new bootloader image must set bits
+> 4 and 5, so the other fork's bootloader is refused (`0xC2`) instead of being misread.
+
 This build also applies MeshCore over-the-air delta updates (`.mota`, detools in-place) staged by the
 MeshCore firmware below the filesystem. Progress is journalled in the page just below `0xD4000`
 (`MOTA_NRF52_JOURNAL`, 0xD3000): an apply interrupted by a power cut resumes on the next power-up, and the
@@ -69,7 +78,7 @@ cannot use is refused before any write (`blrc` `0xBD`).
 `0xF4000..0xFE000` (40 KB) behind 3 zero bytes, so it sits word aligned in the staged container. Before
 anything is written the bootloader checks the image hash, the vector table (stack in RAM, reset handler in the
 bootloader region) and the image's own `MOTABLDR` marker: same board name (`make BOARD=...`, not the USB
-VID/PID, which boards share) and SoftDevice, and the new bootloader must still apply format 3 in-place deltas
+VID/PID, which boards share) and SoftDevice, codec bits 4 and 5, and the new bootloader must still apply format 3 in-place deltas
 with a journal. It then clears the approval and lets the MBR copy the image (`SD_MBR_COMMAND_COPY_BL`), which
 finishes the copy across a power cut and starts the new bootloader. The app is not touched; it boots again
 afterwards. Result codes: `0xC0` handed to the MBR, `0xC1` image unusable, `0xC2` other board or SoftDevice

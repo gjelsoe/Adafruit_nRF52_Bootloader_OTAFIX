@@ -522,7 +522,10 @@ static uint32_t bl_image_check(const struct mota_min* m) {
   uint32_t ma = bl_marker_at(img);
   if (!ma) return 0xC2;
   mota_bl_info_t i; fl_read(ma, &i, sizeof(i));
-  if (!(i.features & MOTA_BL_FEAT_EXT) || memcmp(i.board, g_mota_bl_info.board, MOTA_BL_BOARD_LEN) != 0
+  // codec bits 4 and 5: byte 12 is ours (another OTAFIX fork uses the same magic with byte 12 = storage flags,
+  // 0x04 = QSPI, and never sets bit 4), and the new bootloader can take the next bootloader update
+  if ((i.codec_mask & ((1u << 4) | (1u << MOTA_CODEC_BL_IMAGE))) != ((1u << 4) | (1u << MOTA_CODEC_BL_IMAGE))
+      || !(i.features & MOTA_BL_FEAT_EXT) || memcmp(i.board, g_mota_bl_info.board, MOTA_BL_BOARD_LEN) != 0
       || i.sd_version != g_mota_bl_info.sd_version || i.apply_abi < MOTA_FORMAT_VER
       || !(i.codec_mask & (1u << CODEC_INPLACE)) || !(i.features & MOTA_BL_FEAT_JOURNAL)) return 0xC2;
   for (uint32_t k = 0; k < MOTA_NRF52_BL_IMAGE_SIZE; k += 4) {   // identical to what runs: nothing to copy
