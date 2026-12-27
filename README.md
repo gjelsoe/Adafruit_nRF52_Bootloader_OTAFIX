@@ -58,7 +58,7 @@
 
 This build also applies MeshCore over-the-air delta updates (`.mota`, detools in-place) staged by the
 MeshCore firmware below the filesystem. Progress is journalled in the page just below `0xD4000`
-(`MOTA_NRF52_JOURNAL`, 0xD3000): an apply interrupted by a power cut resumes on the next power-up, and the
+(`MOTA_NRF52_JOURNAL`, 0xD3000), one word per completed step: an apply interrupted by a power cut resumes on the next power-up, and the
 bootloader never jumps into a half-patched app.
 
 **High staging (repeater/sensor).** Builds without ExtraFS keep `0xD4000..0xED000` free, so their app may
@@ -87,7 +87,11 @@ or not OTA capable, `0xC3` the MBR refused, `0xC4` same bootloader as running.
 Builds need GCC 14 or newer: with GCC 13 the Heltec T114 no longer fits (CI uses 15.2).
 
 Capability marker `MOTABLDR` advertises `features = JOURNAL | HIGH_STAGE | EXT`, `codec_mask = 0x34` (codecs
-2, 4 and 5) and, after the original 16 bytes, the SoftDevice version, bootloader version and board name.
+2, 4 and 5) and, after the original 16 bytes, the SoftDevice version, the `motaX.Y.Z` release, the bootloader
+version and the board name. The release comes from the newest git tag (`0.9.2-OTAFIX2.3-mota3.2.4`, each number 0 to 15), so
+tag a release before building it: until then a build carries the number of the previous tag, or 0 (unknown) without one.
+Install this version when no interrupted update is waiting to be resumed: up to mota3.2.3 the journal had
+another layout, which this version ignores.
 Host tests: `cd test && make check`; the power-cut sweep
 `./powerloss_sim <base.img> <delta.mota> <new.img> [uf2_crc0] [double] [high]`; and
 `./layout_test <base.img> <delta.mota> <new.img>` (each request stays in its own layout); and

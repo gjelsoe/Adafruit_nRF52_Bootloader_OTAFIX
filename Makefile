@@ -342,6 +342,10 @@ CFLAGS += -DMK_BOOTLOADER_VERSION='($(word 1,$(_VER)) << 16) + ($(word 2,$(_VER)
 CFLAGS += -DMOTA_BOARD_NAME='"$(BOARD)"'
 _SDV = $(subst ., ,$(SD_VERSION))
 CFLAGS += -DMOTA_SD_VERSION='(($(word 1,$(_SDV)) << 8) + ($(word 2,$(_SDV)) << 4) + $(word 3,$(_SDV)))'
+# OTAFIX release in the marker, from a tag like 0.9.2-OTAFIX2.3-mota3.2.4 -> 0x0324 (each number 0..15); 0 without one
+_MOTAV = $(subst ., ,$(patsubst mota%,%,$(firstword $(filter mota%,$(subst -, ,$(GIT_VERSION))))))
+$(if $(filter-out 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15,$(_MOTAV)),$(error Git tag "$(GIT_VERSION)": the -motaX.Y.Z numbers must be plain numbers from 0 to 15))
+CFLAGS += -DMOTA_RELEASE='((($(word 1,$(_MOTAV)) + 0) << 8) + (($(word 2,$(_MOTAV)) + 0) << 4) + ($(word 3,$(_MOTAV)) + 0))'
 
 # Debug option use RTT for printf
 ifeq ($(DEBUG), 1)

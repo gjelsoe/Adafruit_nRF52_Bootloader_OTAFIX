@@ -17,7 +17,7 @@
 #define MOTA_NRF52_FLASH_PAGE  4096u
 
 // Apply journal: the last page below FS_START is owned by the bootloader. It records which `.mota` is being
-// applied and which detools in-place steps are done (one bit cleared per step, NOR-safe, no erase during
+// applied and which detools in-place steps are done (one word per step, no erase during
 // the apply), so a power loss mid-apply RESUMES on the next boot instead of leaving a half-patched app.
 // The app stages its `.mota` strictly below it (MOTA_NRF52_STAGE_TOP). Backward compatible: an older app
 // that stages up to FS_START always overlaps this page, so this bootloader refuses that container (safe,

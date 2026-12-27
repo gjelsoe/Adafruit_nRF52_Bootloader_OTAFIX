@@ -36,7 +36,8 @@ typedef struct {
   uint8_t  reserved[3];  // 0
   // ---- valid only with MOTA_BL_FEAT_EXT (older markers end above) ----
   uint16_t sd_version;   // SoftDevice it is built for, e.g. 0x0611 = S140 6.1.1, 0x0730 = 7.3.0
-  uint16_t reserved2;    // 0
+  uint16_t release;      // OTAFIX "-motaX.Y.Z" release: (X << 8) | (Y << 4) | Z, e.g. 0x0324; 0 = unknown
+                         // (always 0 before mota3.2.4). bl_version stays the same between such releases.
   uint32_t bl_version;   // MK_BOOTLOADER_VERSION: (major << 16) | (minor << 8) | patch
   char     board[MOTA_BL_BOARD_LEN];   // the BOARD it is built for (make BOARD=...), zero padded. Not the USB
                                        // VID/PID: boards share those (T096, T1 and T114 are all 239A:0071)

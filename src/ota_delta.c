@@ -13,6 +13,9 @@
   #ifndef MOTA_BOARD_NAME
     #define MOTA_BOARD_NAME       "heltec_t096"
   #endif
+  #ifndef MOTA_RELEASE
+    #define MOTA_RELEASE          0x0324
+  #endif
   #ifndef MOTA_SD_VERSION
     #define MOTA_SD_VERSION       0x0611
   #endif
@@ -34,7 +37,7 @@ __attribute__((used)) const mota_bl_info_t g_mota_bl_info = {
   MOTA_BL_FEAT_JOURNAL | MOTA_BL_FEAT_HIGH_STAGE | MOTA_BL_FEAT_EXT,
   { 0, 0, 0 },
   MOTA_SD_VERSION,
-  0,
+  MOTA_RELEASE,                                         // from the Makefile: the "-motaX.Y.Z" in the git tag
   MK_BOOTLOADER_VERSION,
   MOTA_BOARD_NAME,                                      // from the Makefile: BOARD
 };
@@ -203,15 +206,17 @@ struct apply_ctx {
   uint32_t patch_addr, patch_len, patch_pos;
   int lzma;                     // codec 4: the patch is read through g_lz instead of straight from flash
   uint32_t ws_lo, ws_hi;        // workspace = [ws_lo, ws_hi); ws_hi == mota start (never written)
-  int step;                     // last COMPLETED step (persisted in the journal bitmap)
+  int step;                     // last COMPLETED step (persisted in the journal)
   int jfail;                    // journal full / write problem -> abort the apply
 };
 
 // ---- apply journal (MOTA_NRF52_JOURNAL page, bootloader-owned) ------------------------------------
-// [0] "MJNL"  [4] mota_addr  [8] image_hash[0..8)  [16] DONE word (FFFFFFFF = running, 0 = finished)
-// [64..PAGE) step bitmap: completed step k <=> bit (k-1) cleared, cleared strictly in order, so the number
-// of leading cleared bits IS the last completed step. Only bits are cleared during the apply (NOR-safe,
-// one word write per step, no erase); the page is erased once, at the commit point of a fresh apply.
+// [0] "MJN2"  [4] mota_addr  [8] image_hash[0..8)  [16] DONE word (FFFFFFFF = running, 0 = finished)
+// [64..PAGE) one word per step, 0 = step completed, written strictly in order: the number of leading zero
+// words IS the last completed step. One word per step because the nRF52840 allows only 2 writes to a word
+// between erases (nWRITE); a second write is left for a step repeated after a power cut. The page is erased
+// once, at the commit point of a fresh apply, and the magic is written last: a page without it is no journal.
+// ("MJNL" was the older layout with one BIT per step; its pages are ignored.)
 // Active layout: low (journal 0xD3000, containers below it) or high (journal 0xEC000). Chosen per boot from
 // the app's request (check_and_apply) or from whichever journal is active (resume); see ota_layout.h.
 static uint32_t g_jaddr = MOTA_NRF52_JOURNAL;   // journal page
@@ -221,10 +226,10 @@ static void use_layout(int high) {
   g_top   = high ? MOTA_NRF52_STAGE_TOP_HIGH : MOTA_NRF52_STAGE_TOP;
 }
 #define J_ADDR        g_jaddr
-#define J_MAGIC       0x4C4E4A4Du          // "MJNL" little-endian
+#define J_MAGIC       0x324E4A4Du          // "MJN2" little-endian
 #define J_DONE_OFF    16u
 #define J_MAP_OFF     64u
-#define J_MAX_STEPS   ((PAGE - J_MAP_OFF) * 8u)
+#define J_MAX_STEPS   ((PAGE - J_MAP_OFF) / 4u)   // 1008; the largest image needs about 400
 
 static uint32_t j_word(uint32_t off) { uint32_t w; fl_read(J_ADDR + off, &w, 4); return w; }
 static void     j_put(uint32_t off, uint32_t w) { fl_write_words(J_ADDR + off, &w, 1); }
@@ -232,8 +237,9 @@ static void     j_put(uint32_t off, uint32_t w) { fl_write_words(J_ADDR + off, &
 // Fresh apply: (re)initialise the journal for the container at `mota_addr`.
 static void j_begin(uint32_t mota_addr, const uint8_t* image_hash) {
   fl_erase(J_ADDR);
-  uint32_t h[4] = { J_MAGIC, mota_addr, rd_u32(image_hash), rd_u32(image_hash + 4) };
-  fl_write_words(J_ADDR, h, 4);
+  uint32_t h[3] = { mota_addr, rd_u32(image_hash), rd_u32(image_hash + 4) };
+  fl_write_words(J_ADDR + 4, h, 3);
+  j_put(0, J_MAGIC);                               // last: a power cut before this leaves no journal at all
 }
 static void j_finish(void) { j_put(J_DONE_OFF, 0); }
 
@@ -244,25 +250,16 @@ static uint32_t j_active(void) {
 }
 
 static int j_steps_done(void) {
-  int n = 0;
-  for (uint32_t off = J_MAP_OFF; off < PAGE; off += 4) {
-    uint32_t w = j_word(off);
-    if (w == 0) { n += 32; continue; }
-    while (!(w & 1u)) { n++; w >>= 1; }            // count cleared bits from bit 0 up
-    break;
-  }
-  return n;
+  uint32_t n = 0;
+  while (n < J_MAX_STEPS && j_word(J_MAP_OFF + n * 4u) == 0) n++;   // a half-written word = not completed
+  return (int)n;
 }
 
-// Persist "step s completed": clear bits [done, s). Steps only ever advance by one, so this is one word.
+// Persist "step s completed": zero words [done, s). Steps only ever advance by one, so this is one word.
 static int j_set_steps(int done, int s) {
   if (s <= done) return 0;
   if ((uint32_t)s > J_MAX_STEPS) return -1;
-  for (int k = done; k < s; k++) {
-    uint32_t off = J_MAP_OFF + (uint32_t)(k / 32) * 4u;
-    uint32_t w = j_word(off) & ~(1u << (k % 32));
-    j_put(off, w);
-  }
+  for (int k = done; k < s; k++) j_put(J_MAP_OFF + (uint32_t)k * 4u, 0);
   return 0;
 }
 static int dt_mr(void* a, void* dst, uintptr_t src, size_t n) {
@@ -472,12 +469,10 @@ bool ota_delta_resume(void) {
   keep_marker();
   // Low journal first (every older app and every companion), then the high one (only an app that asked for
   // the high layout ever started it). Reading the high page is harmless on a companion (ExtraFS data): an
-  // active journal needs the MJNL magic, the running marker AND a valid container with the same image hash.
+  // active journal needs the MJN2 magic, the running marker AND a valid container with the same image hash.
   uint32_t ja = 0;
   for (int high = 0; high <= 1 && !ja; high++) { use_layout(high); ja = j_active(); }
   if (!ja) return false;
-  uint32_t g = gpregret_get();
-  if (g == GPREGRET_OTA_APPLY || g == GPREGRET_OTA_APPLY_HIGH) gpregret_set(0);
   struct mota_min m;
   uint8_t jh[8]; uint32_t w0 = j_word(8), w1 = j_word(12);
   memcpy(jh, &w0, 4); memcpy(jh + 4, &w1, 4);
@@ -485,10 +480,13 @@ bool ota_delta_resume(void) {
       || memcmp(jh, m.image_hash, 8) != 0 || m.is_full || !codec_ok(m.codec_id)) {
     gpregret2_set(0xBA);                                         // nothing applicable: give up -> DFU
     // Close a low journal so it never loops. A high one is left alone: on a companion that page is ExtraFS
-    // data that only happens to look like a journal, and the bootloader must never write there.
+    // data that only happens to look like a journal, and the bootloader must never write there. A pending
+    // request is not consumed, so such a page cannot block it: check_and_apply handles it next.
     if (g_jaddr == MOTA_NRF52_JOURNAL) j_finish();
     return false;
   }
+  uint32_t g = gpregret_get();
+  if (g == GPREGRET_OTA_APPLY || g == GPREGRET_OTA_APPLY_HIGH) gpregret_set(0);
   return run_apply(ja, &m, 1);
 }
 

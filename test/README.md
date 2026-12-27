@@ -60,8 +60,15 @@ Fills `0xD4000..0xED000` with a pattern standing for a companion's ExtraFS and c
 (`0x6A`) never scans, journals or writes above `0xD3000`, that a high request (`0x6B`) applies a container
 staged below `0xEC000` with its journal there, that a container staged too low for the apply workspace is
 refused before any write (`0xBC`), and that journal-looking ExtraFS data at `0xEC000` is never resumed from
-or written. `apply_sim … high` and `powerloss_sim … 1` run the apply and the power-cut sweep in the high
+or written, and does not block an update request. `apply_sim … high` and `powerloss_sim … 1` run the apply and the power-cut sweep in the high
 layout.
+
+## `powerloss_sim` — power cuts
+
+Cuts power before every flash operation of an apply and boots again as `main.c` does. A short write (the journal
+header) is cut before every word and a page write also half way. When the old app comes back, a new update request
+must then be installed: a half-written journal header once blocked every later request in the high layout. It also
+checks that no flash word is written more than twice between erases (nRF52840 `nWRITE`).
 
 ## Regenerating the committed vector
 

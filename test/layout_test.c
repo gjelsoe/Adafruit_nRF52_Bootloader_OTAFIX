@@ -132,6 +132,25 @@ int main(int argc, char** argv) {
   CHECK(g_gpregret2_host == 0xBA, "rc %02X, want BA", g_gpregret2_host);
   CHECK(memcmp(SNAP, FLASH, FLASH_LEN) == 0, "flash changed");
 
+  printf("6. such a page does not block an update request (it did up to mota3.2.3)\n");
+  for (int hi = 0; hi <= 1; hi++) {
+    fresh(); extrafs_pattern();
+    struct mota_min m;
+    if (hi) for (uint32_t a = MOTA_NRF52_FS_START; a < MOTA_NRF52_FS_START_HIGH; a++) FLASH[a] = 0xFF;
+    uint32_t s = stage(hi ? MOTA_NRF52_STAGE_TOP_HIGH : MOTA_NRF52_STAGE_TOP); use_layout(hi);
+    if (s < MOTA_NRF52_APP_BASE + (uint32_t)bn || !parse_mota_at(s, &m) || s - MOTA_NRF52_APP_BASE < patch_memory_size(&m)) {
+      printf("  (%s: skipped, too large)\n", hi ? "high" : "low"); continue;
+    }
+    uint32_t h[5] = { J_MAGIC, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    memcpy(FLASH + MOTA_NRF52_JOURNAL_HIGH, h, sizeof h);
+    memcpy(SNAP, FLASH, FLASH_LEN);
+    g_gpregret = hi ? GPREGRET_OTA_APPLY_HIGH : GPREGRET_OTA_APPLY;
+    CHECK(!ota_delta_resume(), "resumed from it");                // main.c: before the DFU decision...
+    CHECK(ota_delta_check_and_apply(), "%s: request not applied (rc %02X)", hi ? "high" : "low", g_gpregret2_host);   // ...then this
+    CHECK(app_is_new(), "app is not the new image");
+    if (!hi) CHECK(memcmp(SNAP + MOTA_NRF52_FS_START, FLASH + MOTA_NRF52_FS_START, MOTA_NRF52_FS_START_HIGH - MOTA_NRF52_FS_START) == 0, "ExtraFS written");
+  }
+
   printf("%s\n", fails ? "FAIL" : "PASS: each request stays in its own layout");
   return fails ? 1 : 0;
 }
